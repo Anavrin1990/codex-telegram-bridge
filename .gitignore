@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+.env
+_codex_asar/
+npm-debug.log*
+data/
+logs/
