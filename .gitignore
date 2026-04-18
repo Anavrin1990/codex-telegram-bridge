@@ -3,6 +3,7 @@ dist/
 release/
 .env
 _codex_asar/
+.tg-codex/
 npm-debug.log*
 data/
 logs/

@@ -1,4 +1,6 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
+import path from "node:path";
 
 export interface TelegramUser {
   first_name?: string;
@@ -17,7 +19,9 @@ export interface TelegramChat {
 
 export interface TelegramDocument {
   file_id: string;
+  file_size?: number;
   file_name?: string;
+  mime_type?: string;
 }
 
 export interface TelegramPhotoSize {
@@ -25,6 +29,13 @@ export interface TelegramPhotoSize {
   file_size?: number;
   height: number;
   width: number;
+}
+
+export interface TelegramVoice {
+  duration?: number;
+  file_id: string;
+  file_size?: number;
+  mime_type?: string;
 }
 
 export interface Message {
@@ -35,6 +46,7 @@ export interface Message {
   message_id: number;
   photo?: TelegramPhotoSize[];
   text?: string;
+  voice?: TelegramVoice;
 }
 
 export interface CallbackQuery {
@@ -56,6 +68,11 @@ export interface TelegramInlineKeyboardMarkup {
 export type InlineKeyboardMarkup = TelegramInlineKeyboardMarkup;
 
 export interface SendMessageOptions {
+  reply_markup?: TelegramInlineKeyboardMarkup;
+}
+
+export interface SendMediaOptions {
+  caption?: string;
   reply_markup?: TelegramInlineKeyboardMarkup;
 }
 
@@ -177,6 +194,54 @@ export default class TelegramBot {
     });
   }
 
+  async sendDocument(chatId: number, filePath: string, options: SendMediaOptions = {}): Promise<Message> {
+    return this.callMultipart<Message>(
+      "sendDocument",
+      {
+        caption: options.caption,
+        chat_id: chatId,
+        reply_markup: options.reply_markup
+      },
+      {
+        fieldName: "document",
+        filePath,
+        mimeType: "application/octet-stream"
+      }
+    );
+  }
+
+  async sendPhoto(chatId: number, filePath: string, options: SendMediaOptions = {}): Promise<Message> {
+    return this.callMultipart<Message>(
+      "sendPhoto",
+      {
+        caption: options.caption,
+        chat_id: chatId,
+        reply_markup: options.reply_markup
+      },
+      {
+        fieldName: "photo",
+        filePath,
+        mimeType: mimeTypeForPhotoPath(filePath)
+      }
+    );
+  }
+
+  async sendVoice(chatId: number, filePath: string, options: SendMediaOptions = {}): Promise<Message> {
+    return this.callMultipart<Message>(
+      "sendVoice",
+      {
+        caption: options.caption,
+        chat_id: chatId,
+        reply_markup: options.reply_markup
+      },
+      {
+        fieldName: "voice",
+        filePath,
+        mimeType: "audio/ogg"
+      }
+    );
+  }
+
   async startPolling(): Promise<void> {
     if (this.pollingStarted) {
       return;
@@ -193,6 +258,43 @@ export default class TelegramBot {
       headers: {
         "content-type": "application/json"
       },
+      method: "POST",
+      signal
+    });
+
+    if (!response.ok) {
+      throw new Error(`Telegram API ${method} failed with HTTP ${response.status}.`);
+    }
+
+    const result = (await response.json()) as TelegramApiResponse<T>;
+    if (!result.ok) {
+      throw new Error(result.description ? `Telegram API ${method}: ${result.description}` : `Telegram API ${method} failed.`);
+    }
+
+    return result.result;
+  }
+
+  private async callMultipart<T = true>(
+    method: string,
+    fields: Record<string, unknown>,
+    file: { fieldName: string; filePath: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<T> {
+    const form = new FormData();
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null) {
+        continue;
+      }
+
+      form.append(key, typeof value === "object" ? JSON.stringify(value) : String(value));
+    }
+
+    const buffer = await fs.readFile(file.filePath);
+    const blob = new Blob([new Uint8Array(buffer)], { type: file.mimeType });
+    form.append(file.fieldName, blob, path.basename(file.filePath));
+
+    const response = await fetch(`${this.apiBaseUrl}/${method}`, {
+      body: form,
       method: "POST",
       signal
     });
@@ -276,4 +378,18 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+function mimeTypeForPhotoPath(filePath: string): string {
+  switch (path.extname(filePath).toLowerCase()) {
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".png":
+      return "image/png";
+    case ".webp":
+      return "image/webp";
+    default:
+      return "application/octet-stream";
+  }
 }

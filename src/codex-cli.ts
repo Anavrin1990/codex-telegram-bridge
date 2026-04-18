@@ -67,8 +67,7 @@ export class CodexCliBridge {
       args.push("-c", `model_reasoning_effort="${reasoningEffort}"`);
     }
 
-    const imagePath = options.images?.[0];
-    if (imagePath) {
+    for (const imagePath of options.images ?? []) {
       args.push("-i", imagePath);
     }
 

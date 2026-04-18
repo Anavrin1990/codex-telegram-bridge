@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { TelegramBotStore } from "./bot-store";
 import { CodexCliBridge, CodexCliRun } from "./codex-cli";
 import { CodexUsageReader } from "./codex-usage";
@@ -8,6 +9,7 @@ import { AppConfig } from "./config";
 import { CodexIpcClient } from "./codex-ipc";
 import { CodexSessionStore, SessionFileTailer } from "./codex-sessions";
 import { notificationModeLabel, profileLabel, t, usageWindowLabel } from "./i18n";
+import { isSameOrParentPath, normalizePath } from "./path-utils";
 import TelegramBot, {
   CallbackQuery,
   InlineKeyboardButton,
@@ -17,6 +19,7 @@ import TelegramBot, {
   User
 } from "./telegram-api";
 import { AssistantMessage, LanguageCode, NotificationMode, ProfileId, ThreadInfo } from "./types";
+import { LocalVoiceTranscriber, VoiceTranscriptionResult } from "./voice-transcriber";
 
 interface ActiveCliRunState {
   run: CodexCliRun;
@@ -25,8 +28,13 @@ interface ActiveCliRunState {
 
 interface SavedTelegramAttachment {
   filePath: string;
-  kind: "document" | "photo";
+  kind: "document" | "photo" | "voice";
   originalName: string;
+}
+
+interface OutgoingTelegramAttachment {
+  filePath: string;
+  kindHint: "auto" | "document" | "photo" | "voice";
 }
 
 export class TelegramCodexBridge {
@@ -41,6 +49,7 @@ export class TelegramCodexBridge {
   private readonly store: TelegramBotStore;
   private readonly tailersByChatId = new Map<number, SessionFileTailer>();
   private readonly usageReader: CodexUsageReader;
+  private readonly voiceTranscriber: LocalVoiceTranscriber;
   private readonly deliveredFingerprintsByChatId = new Map<number, Set<string>>();
 
   constructor(config: AppConfig) {
@@ -51,6 +60,15 @@ export class TelegramCodexBridge {
     this.sessions = new CodexSessionStore(config.codexHome);
     this.store = new TelegramBotStore(config.dataDir, config.maxRecents);
     this.usageReader = new CodexUsageReader(config.codexHome);
+    this.voiceTranscriber = new LocalVoiceTranscriber({
+      dataDir: config.dataDir,
+      enabled: config.voiceTranscriptionEnabled,
+      ffmpegPath: config.voiceTranscriptionFfmpegPath,
+      language: config.voiceTranscriptionLanguage,
+      modelPath: config.voiceTranscriptionModelPath,
+      timeoutMs: config.voiceTranscriptionTimeoutMs,
+      useGpu: config.voiceTranscriptionUseGpu
+    });
   }
 
   async start(): Promise<void> {
@@ -133,7 +151,7 @@ export class TelegramCodexBridge {
         return;
       }
 
-      if (message.photo?.length || message.document) {
+      if (message.photo?.length || message.document || message.voice) {
         void this.handleAttachmentMessage(message).catch((error) => this.handleHandlerError(message.chat.id, error));
         return;
       }
@@ -164,17 +182,18 @@ export class TelegramCodexBridge {
     const projectPath = selectedThread?.cwd || state.selectedProjectPath;
 
     if (!projectPath) {
-      await this.bot.sendMessage(chatId, "First choose a project. Then you can send a file or photo and I will drop it into that workspace.");
+      await this.bot.sendMessage(chatId, "First choose a project. Then you can send a file, photo, or voice message and I will drop it into that workspace.");
       return;
     }
 
     const saved = await this.saveTelegramAttachment(message, projectPath);
-    const prompt = buildAttachmentPrompt(saved.filePath, saved.kind, saved.originalName, message.caption || null);
-    const shouldAttachImage = saved.kind === "photo";
+    const voiceTranscription = saved.kind === "voice" ? await this.voiceTranscriber.transcribe(saved.filePath) : null;
+    const prompt = buildAttachmentPrompt(saved.filePath, saved.kind, saved.originalName, message.caption || null, voiceTranscription);
+    const shouldAttachImage = saved.kind === "photo" || isSupportedInputImagePath(saved.filePath);
 
     if (state.pendingAction?.type === "search") {
       await this.store.setPendingAction(chatId, null);
-      await this.bot.sendMessage(chatId, "Search mode was cancelled because you sent a file. I will forward the attachment to Codex instead.");
+      await this.bot.sendMessage(chatId, "Search mode was cancelled because you sent an attachment. I will forward it to Codex instead.");
     }
 
     if (state.pendingAction?.type === "new-chat" || !state.selectedThreadId) {
@@ -510,6 +529,15 @@ export class TelegramCodexBridge {
       return;
     }
 
+    if (thread.transportKind === "ipc" && imagePaths.length > 0) {
+      await this.bot.sendMessage(
+        chatId,
+        "Images are forwarded through the local Codex CLI so Codex receives the actual image, not just a file path."
+      );
+      await this.startCliResume(chatId, thread, prompt, imagePaths);
+      return;
+    }
+
     if (thread.transportKind === "ipc") {
       const response = await this.ipcClient.sendUserMessage(thread.id, cwd, prompt);
       if (response.resultType === "success") {
@@ -667,7 +695,8 @@ export class TelegramCodexBridge {
       "",
       "Send plain text after selecting a chat.",
       "If only a project is selected, the next plain text message will create a new chat there.",
-      "Photos and files are saved into the selected project and then forwarded to Codex."
+      "Photos, files, and voice messages are saved into the selected project and then forwarded to Codex.",
+      "When Codex replies with a local file path or markdown file link inside the selected project, I upload it back to Telegram."
     ]
       .filter(Boolean)
       .join("\n");
@@ -981,7 +1010,7 @@ export class TelegramCodexBridge {
 
     let fileId: string;
     let fileName: string;
-    let kind: "document" | "photo";
+    let kind: SavedTelegramAttachment["kind"];
 
     if (message.document) {
       fileId = message.document.file_id;
@@ -992,6 +1021,10 @@ export class TelegramCodexBridge {
       fileId = photo.file_id;
       fileName = `photo-${Date.now()}.jpg`;
       kind = "photo";
+    } else if (message.voice) {
+      fileId = message.voice.file_id;
+      fileName = `voice-${Date.now()}${extensionForVoiceMimeType(message.voice.mime_type)}`;
+      kind = "voice";
     } else {
       throw new Error("Unsupported attachment type.");
     }
@@ -1067,7 +1100,7 @@ export class TelegramCodexBridge {
       return;
     }
 
-    await this.sendLongMessage(chatId, thread.lastAssistantMessage.text);
+    await this.sendAssistantMessage(chatId, thread.lastAssistantMessage.text, thread.cwd || state.selectedProjectPath);
   }
 
   private async sendStatus(chatId: number): Promise<void> {
@@ -1085,6 +1118,9 @@ export class TelegramCodexBridge {
       `Codex CLI: ${this.config.codexCliPath}`,
       `IPC pipe: ${this.config.codexIpcPipe}`,
       `IPC ready: ${ipcReady ? "yes" : "no"}`,
+      `Voice transcription: ${this.config.voiceTranscriptionEnabled ? "enabled" : "disabled"}`,
+      `Voice transcription GPU: ${this.config.voiceTranscriptionUseGpu ? "yes" : "no"}`,
+      `Voice model: ${this.config.voiceTranscriptionModelPath}`,
       `${t(lang, "project")}: ${state.selectedProjectPath ?? t(lang, "project.none")}`,
       `${t(lang, "chat")}: ${thread?.title ?? state.selectedThreadId ?? t(lang, "chat.none")}`,
       `${t(lang, "transport")}: ${thread ? describeTransport(thread, lang) : t(lang, "chat.none")}`,
@@ -1146,6 +1182,81 @@ export class TelegramCodexBridge {
       .join("\n");
 
     await this.bot.sendMessage(chatId, lines);
+  }
+
+  private async sendAssistantMessage(chatId: number, text: string, projectPath: string | null): Promise<void> {
+    await this.sendLongMessage(chatId, text);
+
+    const attachments = await this.resolveOutgoingAttachments(text, projectPath);
+    for (const attachment of attachments) {
+      await this.sendOutgoingAttachment(chatId, attachment);
+    }
+  }
+
+  private async resolveOutgoingAttachments(text: string, projectPath: string | null): Promise<OutgoingTelegramAttachment[]> {
+    if (!projectPath) {
+      return [];
+    }
+
+    const result: OutgoingTelegramAttachment[] = [];
+    const seen = new Set<string>();
+
+    for (const candidate of extractOutgoingFileCandidates(text)) {
+      const filePath = normalizeLocalFileCandidate(candidate.filePath);
+      if (!filePath || seen.has(normalizePath(filePath)) || !isSameOrParentPath(projectPath, filePath)) {
+        continue;
+      }
+
+      let stat;
+      try {
+        stat = await fs.stat(filePath);
+      } catch {
+        continue;
+      }
+
+      if (!stat.isFile()) {
+        continue;
+      }
+
+      seen.add(normalizePath(filePath));
+      result.push({
+        filePath,
+        kindHint: candidate.kindHint
+      });
+    }
+
+    return result;
+  }
+
+  private async sendOutgoingAttachment(chatId: number, attachment: OutgoingTelegramAttachment): Promise<void> {
+    const kind = resolveOutgoingAttachmentKind(attachment);
+    const caption = truncateCaption(path.basename(attachment.filePath));
+
+    try {
+      if (kind === "photo") {
+        try {
+          await this.bot.sendPhoto(chatId, attachment.filePath, { caption });
+          return;
+        } catch {
+          await this.bot.sendDocument(chatId, attachment.filePath, { caption });
+          return;
+        }
+      }
+
+      if (kind === "voice") {
+        try {
+          await this.bot.sendVoice(chatId, attachment.filePath, { caption });
+          return;
+        } catch {
+          await this.bot.sendDocument(chatId, attachment.filePath, { caption });
+          return;
+        }
+      }
+
+      await this.bot.sendDocument(chatId, attachment.filePath, { caption });
+    } catch (error) {
+      await this.bot.sendMessage(chatId, `Could not upload ${path.basename(attachment.filePath)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private async sendLongMessage(chatId: number, text: string): Promise<void> {
@@ -1294,7 +1405,7 @@ export class TelegramCodexBridge {
         }
 
         const prefix = message.phase === "commentary" ? "[Codex commentary]\n\n" : "";
-        await this.sendLongMessage(chatId, `${prefix}${message.text}`);
+        await this.sendAssistantMessage(chatId, `${prefix}${message.text}`, thread.cwd || activeState.selectedProjectPath);
       },
       pollIntervalMs: this.config.pollIntervalMs
     });
@@ -1432,15 +1543,31 @@ export class TelegramCodexBridge {
   }
 }
 
-function buildAttachmentPrompt(filePath: string, kind: SavedTelegramAttachment["kind"], originalName: string, caption: string | null): string {
+function buildAttachmentPrompt(
+  filePath: string,
+  kind: SavedTelegramAttachment["kind"],
+  originalName: string,
+  caption: string | null,
+  voiceTranscription: VoiceTranscriptionResult | null
+): string {
+  const instruction =
+    kind === "photo"
+      ? "Use the local image and describe what you see or apply the user's request to it."
+      : kind === "voice"
+        ? voiceTranscription?.text
+          ? "Use the local transcript as the primary content of this Telegram voice message. The original audio file is still available on disk if needed."
+          : "This is a Telegram voice message saved as a local audio file. Local transcription did not produce text, so inspect the audio file if needed."
+        : "Open the local file directly from disk and use it for the requested task.";
+
   const lines = [
     caption ? `User note: ${caption}` : "Please inspect the Telegram attachment.",
     `Local file: ${filePath}`,
     `Original file name: ${originalName}`,
-    kind === "photo"
-      ? "Use the local image and describe what you see or apply the user's request to it."
-      : "Open the local file directly from disk and use it for the requested task."
-  ];
+    voiceTranscription?.text ? `Local voice transcript: ${voiceTranscription.text}` : null,
+    voiceTranscription?.error ? `Local voice transcription error: ${voiceTranscription.error}` : null,
+    voiceTranscription ? `Local voice transcription elapsed: ${voiceTranscription.elapsedMs} ms` : null,
+    instruction
+  ].filter(Boolean);
 
   return lines.join("\n");
 }
@@ -1489,6 +1616,207 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+function extensionForVoiceMimeType(mimeType: string | undefined): string {
+  if (mimeType?.toLowerCase().includes("mpeg")) {
+    return ".mp3";
+  }
+
+  return ".ogg";
+}
+
+function extractOutgoingFileCandidates(text: string): OutgoingTelegramAttachment[] {
+  const candidates: OutgoingTelegramAttachment[] = [];
+
+  for (const line of linesOutsideCodeFences(text)) {
+    for (const candidate of extractMarkdownFileCandidates(line)) {
+      candidates.push(candidate);
+    }
+
+    const explicit = extractExplicitTelegramAttachmentCandidate(line);
+    if (explicit) {
+      candidates.push(explicit);
+      continue;
+    }
+
+    const barePath = extractBareLocalFilePathLine(line);
+    if (barePath) {
+      candidates.push({
+        filePath: barePath,
+        kindHint: "auto"
+      });
+    }
+  }
+
+  return candidates;
+}
+
+function extractBareLocalFilePathLine(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed || /[\t\n\r]/.test(trimmed)) {
+    return null;
+  }
+
+  const cleaned = stripWrapping(trimmed);
+  return looksLikeLocalPath(cleaned) ? cleaned : null;
+}
+
+function extractExplicitTelegramAttachmentCandidate(line: string): OutgoingTelegramAttachment | null {
+  const match = line.match(
+    /^\s*(?:telegram|send\s+to\s+telegram|telegram[-_\s]*(image|photo|file|document|voice)|attachment)\s*:\s*(.+?)\s*$/i
+  );
+  if (!match) {
+    return null;
+  }
+
+  const rawKind = (match[1] || "").toLowerCase();
+  const kindHint =
+    rawKind === "image" || rawKind === "photo"
+      ? "photo"
+      : rawKind === "voice"
+        ? "voice"
+        : rawKind === "file" || rawKind === "document"
+          ? "document"
+          : "auto";
+
+  return {
+    filePath: match[2],
+    kindHint
+  };
+}
+
+function extractMarkdownFileCandidates(line: string): OutgoingTelegramAttachment[] {
+  const result: OutgoingTelegramAttachment[] = [];
+  const markdownLinkPattern = /(!?)\[[^\]]*]\(([^)\r\n]+)\)/g;
+
+  for (const match of line.matchAll(markdownLinkPattern)) {
+    const target = stripMarkdownLinkTitle(match[2]);
+    if (!looksLikeLocalPath(stripWrapping(target))) {
+      continue;
+    }
+
+    result.push({
+      filePath: target,
+      kindHint: match[1] === "!" ? "photo" : "auto"
+    });
+  }
+
+  return result;
+}
+
+function linesOutsideCodeFences(text: string): string[] {
+  const result: string[] = [];
+  let insideFence = false;
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      insideFence = !insideFence;
+      continue;
+    }
+
+    if (!insideFence) {
+      result.push(line);
+    }
+  }
+
+  return result;
+}
+
+function looksLikeLocalPath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value) || /^file:/i.test(value);
+}
+
+function normalizeLocalFileCandidate(value: string): string | null {
+  let cleaned = stripWrapping(value.trim());
+  if (!cleaned) {
+    return null;
+  }
+
+  if (/^file:/i.test(cleaned)) {
+    try {
+      cleaned = fileURLToPath(cleaned);
+    } catch {
+      return null;
+    }
+  } else {
+    try {
+      cleaned = decodeURI(cleaned);
+    } catch {
+      // Keep the original path if it was not URI-encoded.
+    }
+  }
+
+  if (!looksLikeLocalPath(cleaned) || !path.isAbsolute(cleaned)) {
+    return null;
+  }
+
+  return path.resolve(cleaned);
+}
+
+function resolveOutgoingAttachmentKind(attachment: OutgoingTelegramAttachment): "document" | "photo" | "voice" {
+  if (attachment.kindHint === "photo" || attachment.kindHint === "voice" || attachment.kindHint === "document") {
+    return attachment.kindHint;
+  }
+
+  if (isTelegramPhotoPath(attachment.filePath)) {
+    return "photo";
+  }
+
+  if (isTelegramVoicePath(attachment.filePath)) {
+    return "voice";
+  }
+
+  return "document";
+}
+
+function isSupportedInputImagePath(filePath: string): boolean {
+  return [".jpg", ".jpeg", ".png", ".webp"].includes(path.extname(filePath).toLowerCase());
+}
+
+function isTelegramPhotoPath(filePath: string): boolean {
+  return [".jpg", ".jpeg", ".png", ".webp"].includes(path.extname(filePath).toLowerCase());
+}
+
+function isTelegramVoicePath(filePath: string): boolean {
+  return [".oga", ".ogg", ".opus"].includes(path.extname(filePath).toLowerCase());
+}
+
+function stripMarkdownLinkTitle(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("<")) {
+    const closing = trimmed.indexOf(">");
+    return closing > 0 ? trimmed.slice(0, closing + 1) : trimmed;
+  }
+
+  const titledMatch = trimmed.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')$/);
+  return titledMatch ? titledMatch[1] : trimmed;
+}
+
+function stripWrapping(value: string): string {
+  let result = value.trim();
+  if (result.startsWith("<") && result.endsWith(">")) {
+    result = result.slice(1, -1).trim();
+  }
+
+  if (
+    (result.startsWith("\"") && result.endsWith("\"")) ||
+    (result.startsWith("'") && result.endsWith("'")) ||
+    (result.startsWith("`") && result.endsWith("`"))
+  ) {
+    result = result.slice(1, -1).trim();
+  }
+
+  return result;
+}
+
+function truncateCaption(value: string, maxLength = 1024): string {
+  if (value.length <= maxLength) {
+    return value;
+  }
+
+  return `${value.slice(0, maxLength - 3).trim()}...`;
 }
 
 function describeTransport(thread: ThreadInfo, language: LanguageCode): string {

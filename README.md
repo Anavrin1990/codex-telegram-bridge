@@ -9,7 +9,8 @@ This project runs on your own Windows machine, talks to your local Codex install
 - create new chats from Telegram
 - send messages from Telegram into Codex
 - mirror Codex replies back into Telegram
-- send files and images from Telegram into the selected project
+- send files, images, and voice messages from Telegram into the selected project
+- send Codex-created local files, images, and OGG/Opus voice files back to Telegram
 - view recent chats, favorites, settings, language, and usage windows
 
 This is designed for personal self-hosting. Every user should create their own Telegram bot with `@BotFather`, use their own token, and configure their own Telegram username or numeric user ID.
@@ -36,7 +37,9 @@ Nothing here is a hosted SaaS. Your machine is the server.
 - Recents and favorites
 - Bot UI language switch: Russian / English
 - Usage screen for current local 5-hour and weekly Codex windows
-- File and photo uploads into the selected project
+- File, photo, and voice uploads into the selected project
+- Local Telegram voice transcription through FFmpeg + whisper.cpp models
+- Codex-to-Telegram media mirroring for local file paths or markdown file links inside the selected project
 - Notification modes: all replies / final only / mute
 - Local persistent bot state
 - Restart-friendly launcher with logging
@@ -205,6 +208,24 @@ npm run pack:release
 - `UPLOADS_RELATIVE_DIR`
   Relative folder inside each selected project where Telegram uploads are saved
 
+- `VOICE_TRANSCRIPTION_ENABLED`
+  Enables local transcription for Telegram voice messages. Defaults to `true`.
+
+- `VOICE_TRANSCRIPTION_FFMPEG_PATH`
+  FFmpeg executable used for local voice transcription. Defaults to `ffmpeg`.
+
+- `VOICE_TRANSCRIPTION_MODEL_PATH`
+  Local whisper.cpp model path. Defaults to `.\data\models\ggml-small-q5_1.bin`.
+
+- `VOICE_TRANSCRIPTION_LANGUAGE`
+  Voice transcription language. Defaults to `ru`; use `auto` for auto-detect.
+
+- `VOICE_TRANSCRIPTION_TIMEOUT_MS`
+  Maximum time allowed for one local voice transcription run.
+
+- `VOICE_TRANSCRIPTION_USE_GPU`
+  Enables FFmpeg whisper GPU acceleration when available. Defaults to `true`.
+
 ## Files Created by the Bridge
 
 - `data/telegram-state.json`
@@ -214,7 +235,39 @@ npm run pack:release
   Runtime log file
 
 - `<project>/.tg-codex/uploads/...`
-  Saved Telegram files and images
+  Saved Telegram files, images, and voice messages
+
+## Media Transfer Notes
+
+Telegram-to-Codex:
+
+- photos are saved locally and passed to Codex as image inputs when the local CLI transport is used
+- image files sent as documents are also treated as image inputs when possible
+- regular documents are saved locally and forwarded to Codex as local file paths
+- voice messages are saved locally, transcribed with local FFmpeg + whisper.cpp, and forwarded to Codex with both the transcript and local audio path
+- when an open Codex Desktop IPC chat receives an image, the bridge resumes that chat through the local Codex CLI so Codex receives the image content, not only the path
+
+Voice transcription setup:
+
+- install an FFmpeg build that includes the `whisper` filter
+- download a local whisper.cpp model, for example:
+
+```powershell
+mkdir .\data\models -Force
+curl.exe -L -o .\data\models\ggml-small-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+```
+
+- `ggml-small-q5_1.bin` is the default compromise used here: still local and free, materially more accurate than `tiny`/`base` on short Russian voice commands, and much smaller than the full `small` model
+- for maximum speed, set `VOICE_TRANSCRIPTION_MODEL_PATH=.\data\models\ggml-tiny.bin` or `.\data\models\ggml-base.bin`; for higher accuracy, use a larger whisper.cpp model
+- on machines with a supported GPU, keep `VOICE_TRANSCRIPTION_USE_GPU=true`; on this Windows setup it reduced an 11.7-second Telegram voice transcription from about 27 seconds to about 10 seconds with `ggml-small-q5_1.bin`
+
+Codex-to-Telegram:
+
+- if Codex replies with a local file path on its own line, the bridge uploads that file back to Telegram
+- markdown image links such as `![preview](D:\project\image.png)` are uploaded as photos
+- markdown file links such as `[report](D:\project\report.pdf)` are uploaded as documents
+- explicit lines such as `telegram-file: D:\project\report.pdf`, `telegram-image: D:\project\image.png`, or `telegram-voice: D:\project\voice.ogg` are supported
+- outgoing files are only uploaded when they are inside the currently selected project
 
 ## Security, Privacy, and Risk
 
