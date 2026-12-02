@@ -54,7 +54,7 @@ test("Telegram attachments never follow a project junction to files outside the 
     `telegram-file: ${path.join(project, "local-link", "unrelated.txt")}`,
     `telegram-file: ${goodFile}`
   ].join("\n"), project);
-  assert.deepEqual(result.map((file: any) => file.filePath.toLowerCase()), [goodFile.toLowerCase()]);
+  assert.deepEqual(result.map((file: any) => file.filePath.toLowerCase()), [(await fs.realpath(goodFile)).toLowerCase()]);
   const uploader = new TelegramCodexBridge(createConfig({ uploadsRelativeDir: path.join("local-link", "outside-writes") })) as any;
   let fetched = false;
   uploader.downloadTelegramFile = async () => { fetched = true; return Buffer.from("must stay in project"); };

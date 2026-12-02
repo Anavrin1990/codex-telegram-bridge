@@ -32,7 +32,7 @@ test('probe recognizes an official cached model in place without creating the vo
   const cached = model(path.join(home, '.cache', 'huggingface', 'hub', 'models--Systran--faster-whisper-small', 'snapshots', 'c'.repeat(40)));
   const { status, result } = run('probe', '--device', 'cpu');
   assert.equal(status, 1);
-  assert.equal(path.relative(cached, result.modelPath), '');
+  assert.equal(path.relative(fs.realpathSync(cached), fs.realpathSync(result.modelPath)), '');
   assert.equal(result.modelSource, 'cache');
   assert.deepEqual(result.missing, ['runtime']);
   assert.equal(fs.existsSync(voiceDir), false);

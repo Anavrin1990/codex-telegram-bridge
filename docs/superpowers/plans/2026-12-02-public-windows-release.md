@@ -10,3 +10,5 @@
 6. Publish under the unchanged upstream non-commercial license, verify branch and release artifact, and document exact install/check/upgrade/recovery commands for people and agents.
 
 On Windows, sandboxed Git can fail in MSYS with `NtCreateDirectoryObject ... 0xC0000022`. For the approved read-only local clone or Git operation, rerun in the eligible native terminal. Do not treat this as a broken remote or replace Git history.
+
+Windows CI may expose temporary folders through 8.3 aliases. When a tested API intentionally returns a real path, canonicalize the expected fixture with `realpath` too; a lowercase string comparison cannot resolve a short-name alias.
