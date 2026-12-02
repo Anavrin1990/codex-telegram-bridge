@@ -12,3 +12,5 @@
 On Windows, sandboxed Git can fail in MSYS with `NtCreateDirectoryObject ... 0xC0000022`. For the approved read-only local clone or Git operation, rerun in the eligible native terminal. Do not treat this as a broken remote or replace Git history.
 
 Windows CI may expose temporary folders through 8.3 aliases. When a tested API intentionally returns a real path, canonicalize the expected fixture with `realpath` too; a lowercase string comparison cannot resolve a short-name alias.
+
+Run the full Windows suite in a native shell if the restricted sandbox blocks the Desktop test server with loopback `EACCES` or fixtures with junction `EPERM`. Keep those tests enabled.

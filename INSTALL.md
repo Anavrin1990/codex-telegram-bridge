@@ -81,6 +81,8 @@ try {
 
 Use **Check for updates** in the tray. Confirm the download. The updater checks the installer against the SHA-256 digest published by GitHub for the release asset, then opens the download folder. Choose **Exit** from the tray and run the downloaded Setup file yourself.
 
+If GitHub limits anonymous API requests, the check uses the official release page and its published checksum instead. Checking never downloads or installs the installer.
+
 Agents can use the same checker and downloader. The first command is read-only; the second must be run only after the owner approves the specific version. Neither command executes the installer.
 
 ```powershell

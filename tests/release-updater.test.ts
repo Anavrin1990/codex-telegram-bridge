@@ -31,6 +31,46 @@ test("updater never accepts a download from a different repository or without a 
   }
 });
 
+test("public API rate limits fall back to the official GitHub release and checksum without fetching the executable", async () => {
+  const calls: string[] = [];
+  const updater = new ReleaseUpdater(async (url, options) => {
+    const address = String(url);
+    const method = options?.method ?? "GET";
+    calls.push(`${method} ${address}`);
+    if (address.startsWith("https://api.github.com/")) return new Response(null, { status: 403, headers: { "X-RateLimit-Remaining": "0" } });
+    if (address === `https://github.com/${RELEASE_REPOSITORY}/releases/latest`) {
+      return new Response(null, { status: 302, headers: { location: releaseUrl } });
+    }
+    if (address === assetUrl + ".sha256") return new Response(`${digest.slice(7)}  ${RELEASE_INSTALLER}\n`);
+    if (address === assetUrl && method === "HEAD") return new Response(null, { headers: { "content-length": String(asset.length) } });
+    throw new Error("unexpected download");
+  });
+  assert.deepEqual((await updater.check("1.0.0"))?.download, { url: assetUrl, sha256: digest.slice(7), size: asset.length });
+  assert.ok(!calls.includes("GET " + assetUrl));
+});
+
+test("public fallback rejects a different fork and refuses unchecked checksum redirects", async () => {
+  const calls: string[] = [];
+  let target = releaseUrl.replace(RELEASE_REPOSITORY, "attacker/bridge");
+  let redirect = "https://example.test/checksum";
+  const latestUrl = `https://github.com/${RELEASE_REPOSITORY}/releases/latest`;
+  const updater = new ReleaseUpdater(async url => {
+    const address = String(url);
+    calls.push(address);
+    if (address.startsWith("https://api.github.com/")) return new Response(null, { status: 429 });
+    if (address === latestUrl) return new Response(null, { status: 302, headers: { location: target } });
+    return new Response(null, { status: 302, headers: { location: redirect } });
+  });
+  await assert.rejects(updater.check("1.0.0"), /official stable release/);
+  assert.equal(calls.length, 2);
+  target = releaseUrl;
+  assert.equal((await updater.check("1.0.0"))?.download, null);
+  assert.equal(calls.at(-1), assetUrl + ".sha256");
+  redirect = (assetUrl + ".sha256").replace(RELEASE_REPOSITORY, "attacker/bridge");
+  assert.equal((await updater.check("1.0.0"))?.download, null);
+  assert.equal(calls.at(-1), assetUrl + ".sha256");
+});
+
 test("explicit download leaves only a verified installer, and discards corrupt or length-mismatched data", async context => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), "bridge-updater-"));
   context.after(() => fs.rm(folder, { recursive: true, force: true }));
