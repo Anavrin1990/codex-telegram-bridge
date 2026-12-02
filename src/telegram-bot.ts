@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TelegramBotStore } from "./bot-store";
 import { CodexCliBridge, CodexCliRun } from "./codex-cli";
+import { hasCodexCliExecutable } from "./codex-cli-path";
 import { DesktopChatCreator } from "./codex-desktop-chats";
 import { getCodexDesktopStatus, startCodexDesktop, stopCodexDesktop } from "./codex-desktop";
 import { CodexUsageReader } from "./codex-usage";
@@ -1473,7 +1474,7 @@ export class TelegramCodexBridge {
     const lines = [
       `Projects root: ${this.config.projectsRoot}`,
       `Codex home: ${this.config.codexHome}`,
-      `Codex CLI: ${this.config.codexCliPath}`,
+      t(lang, hasCodexCliExecutable({ configuredPath: this.config.codexCliPath }) ? "status.cli.available" : "status.cli.missing"),
       `IPC pipe: ${this.config.codexIpcPipe}`,
       `IPC ready: ${ipcReady ? "yes" : "no"}`,
       `Desktop app tools ready: ${appToolsReady ? "yes" : "no"}`,

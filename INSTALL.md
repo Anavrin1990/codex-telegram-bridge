@@ -46,6 +46,12 @@ Setup refuses to overwrite existing configuration. Use ``--replace`` to update t
 
 If a local agent does the setup, give it the installer location, the absolute token-file path, and your numeric user ID. The agent can run ``setup-bridge.mjs``, check ``status``, and launch the tray. You complete BotFather and the private challenge and save the secret locally. The agent should never read the token into its transcript or ask you to disclose it.
 
+Desktop and CLI are independent. For Desktop chats, install and sign in to the Codex app; a separate CLI is not required. For explicit CLI chats, the bridge needs a usable local Codex CLI executable. It can use the Desktop-managed CLI or a native executable on PATH. If it cannot find one, set `CODEX_CLI_PATH` to your `codex.exe`; it does not install a runtime or silently change chat types. See `/status` for both checks.
+
+## Optional Codex skill
+
+In the tray, open **Codex skill** to install into Codex's standard user directory, choose a different skills directory, or open the bundled `SKILL.md` for manual copying. The bridge works without the skill. See [agent-skill.md](docs/agent-skill.md) for manual and CLI options.
+
 ## Build from source
 
 Use Windows x64 with Node.js 24 LTS and the .NET 10 SDK pinned in `global.json` for a tray build. PowerShell commands from the repository root:

@@ -5,6 +5,14 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { CodexCliBridge } from "../src/codex-cli";
 
+test("a missing CLI fails the explicit CLI run without an unobserved start rejection", async () => {
+  const launch = (() => { throw Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }); }) as typeof spawn;
+  const run = new CodexCliBridge("C:\\missing\\codex.exe", launch).resumeSession({
+    cwd: process.cwd(), sessionId: "test", prompt: "test"
+  });
+  await assert.rejects(run.completed, /Codex CLI.*was not found.*Desktop chats do not require/i);
+});
+
 test("create and resume CLI use a hidden console and preserve arguments and responses", async () => {
   const calls: { args: string[]; options: any }[] = [];
   const children: any[] = [];

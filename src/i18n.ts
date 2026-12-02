@@ -9,6 +9,8 @@ interface Dictionary {
 const dictionaries: Record<LanguageCode, Dictionary> = {
   en: {
     "app.ready": "Local Codex bridge is ready.",
+    "status.cli.available": "Codex CLI: executable found",
+    "status.cli.missing": "Codex CLI: not found. Desktop chats do not need it.",
     "desktop.model.choose": "Choose a model",
     "desktop.model.name": "Model",
     "desktop.model.inherit": "Use Codex settings",
@@ -98,6 +100,8 @@ const dictionaries: Record<LanguageCode, Dictionary> = {
   },
   ru: {
     "app.ready": "Локальный мост Codex готов.",
+    "status.cli.available": "Codex CLI: исполняемый файл найден",
+    "status.cli.missing": "Codex CLI: не найден. Для чатов Desktop он не нужен.",
     "desktop.model.choose": "Выбор модели",
     "desktop.model.name": "Модель",
     "desktop.model.inherit": "Как в Codex",

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveCodexCliPath } from "../src/codex-cli-path";
+import { resolveCodexCliPath, hasCodexCliExecutable } from "../src/codex-cli-path";
 
 test("managed CLI paths follow desktop updates, but custom paths remain explicit", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-cli-path-"));
@@ -38,8 +38,21 @@ test("CLI resolution retains the sandbox fallback when no desktop installation e
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-cli-fallback-"));
   try {
     const codexHome = path.join(root, ".codex");
-    assert.equal(resolveCodexCliPath({ codexHome, localAppData: root }), path.join(codexHome, ".sandbox-bin", "codex.exe"));
+    assert.equal(resolveCodexCliPath({ codexHome, localAppData: root, searchPath: "" }), path.join(codexHome, ".sandbox-bin", "codex.exe"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a native standalone Codex CLI on PATH is available without Codex Desktop", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-native-cli-"));
+  try {
+    const cli = path.join(root, "codex.exe");
+    fs.writeFileSync(cli, "fixture");
+    const options = { codexHome: path.join(root, ".codex"), localAppData: root, searchPath: root };
+    assert.equal(resolveCodexCliPath(options), cli);
+    assert.equal(hasCodexCliExecutable(options), true);
+    fs.unlinkSync(cli);
+    assert.equal(hasCodexCliExecutable(options), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

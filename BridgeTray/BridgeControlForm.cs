@@ -167,6 +167,18 @@ internal sealed class BridgeControlForm : Form
             menu.Items.Add("Configure Telegram…", null, async (_, _) => await RunActionAsync(ConfigureTelegramAsync));
             menu.Items.Add("Voice recognition…", null, async (_, _) => await RunActionAsync(ConfigureVoiceAsync));
             menu.Items.Add("Check for updates…", null, async (_, _) => await CheckForUpdatesAsync(true));
+            if (File.Exists(_features.SkillFile))
+            {
+                var skill = new ToolStripMenuItem("Codex skill");
+                skill.DropDownItems.Add("Install for Codex…", null, async (_, _) => await RunActionAsync(() => InstallSkillAsync(null)));
+                skill.DropDownItems.Add("Choose a skills folder…", null, async (_, _) => await RunActionAsync(InstallSkillToFolderAsync));
+                skill.DropDownItems.Add("Open SKILL.md to copy manually", null, async (_, _) => await RunActionAsync(() =>
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_features.SkillFile) { UseShellExecute = true });
+                    return Task.CompletedTask;
+                }));
+                menu.Items.Add(skill);
+            }
         }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, async (_, _) => await ExitAsync());
@@ -339,6 +351,29 @@ internal sealed class BridgeControlForm : Form
             form.ShowDialog();
         }
         return Task.CompletedTask;
+    }
+
+    private async Task InstallSkillToFolderAsync()
+    {
+        using var dialog = new FolderBrowserDialog { Description = "Choose your Codex skills folder (a telegram-bridge subfolder will be created)." };
+        if (dialog.ShowDialog() == DialogResult.OK) await InstallSkillAsync(dialog.SelectedPath);
+    }
+
+    private async Task InstallSkillAsync(string? folder)
+    {
+        if (_features is null) return;
+        var preview = await _features.SkillAsync("preview", folder);
+        if (!preview.Ok || preview.Status == "conflict" || preview.Status == "already-installed")
+        {
+            var notice = preview.Error ?? (preview.Status == "already-installed" ? "This skill is already installed." : "The existing skill was not changed.");
+            MessageBox.Show(notice + "\n" + preview.Path, Text);
+            return;
+        }
+        if (MessageBox.Show($"Copy the optional Telegram Bridge skill to:\n{preview.Path}\n\nExisting skills will not be overwritten.", Text,
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        var result = await _features.SkillAsync("install", folder);
+        MessageBox.Show(result.Ok ? $"Skill installed at {result.Path}. Start a new Codex chat if it does not appear." :
+            result.Error ?? "The skill was not installed.", Text);
     }
 
     private async Task CheckForUpdatesAsync(bool interactive)

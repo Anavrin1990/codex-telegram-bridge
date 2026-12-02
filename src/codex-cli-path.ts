@@ -6,6 +6,32 @@ interface CodexCliPathOptions {
   configuredPath?: string;
   codexHome?: string;
   localAppData?: string;
+  searchPath?: string;
+}
+
+function isFile(file: string): boolean {
+  try { return fs.statSync(file).isFile(); } catch { return false; }
+}
+
+function searchExecutable(name: string, searchPath = process.env.PATH ?? ""): string | undefined {
+  for (const entry of searchPath.split(path.delimiter)) {
+    const dir = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (!path.isAbsolute(dir)) continue;
+    const direct = path.join(dir, name);
+    if (isFile(direct)) return direct;
+    if (name.toLowerCase() === "codex.exe") {
+      // Windows npm's .cmd shim is not passed to a shell. Use its native x64 CLI if present.
+      const native = path.join(dir, "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64",
+        "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe");
+      if (isFile(native)) return native;
+    }
+  }
+  return undefined;
+}
+
+export function hasCodexCliExecutable(options: CodexCliPathOptions): boolean {
+  const file = resolveCodexCliPath(options);
+  return path.isAbsolute(file) ? isFile(file) : Boolean(searchExecutable(file, options.searchPath));
 }
 
 export function resolveCodexCliPath(options: CodexCliPathOptions): string {
@@ -40,5 +66,5 @@ export function resolveCodexCliPath(options: CodexCliPathOptions): string {
   } catch {
     // Desktop may not be installed yet, or an update may be replacing its files.
   }
-  return configured || path.join(codexHome, ".sandbox-bin", "codex.exe");
+  return searchExecutable("codex.exe", options.searchPath) || configured || path.join(codexHome, ".sandbox-bin", "codex.exe");
 }

@@ -14,6 +14,11 @@ internal sealed class InstalledFeatures(string root, string dataDirectory)
     public async Task ConfigureTelegramAsync(string localTokenFile, string telegramUserId)
         => _ = await RunJsonAsync<JsonElement>("scripts/setup-bridge.mjs", "--token-file", localTokenFile, "--user-id", telegramUserId, "--verify");
 
+    public string SkillFile => Path.Combine(root, "skills", "telegram-bridge", "SKILL.md");
+    public Task<SkillSetupResult> SkillAsync(string command, string? folder)
+        => RunJsonAsync<SkillSetupResult>("scripts/install-agent-skill.mjs",
+            folder is null ? [command, "--client", "codex"] : [command, "--client", "codex", "--skills-dir", folder]);
+
     public Task<VoicePackResult> VoiceAsync(string command, string device, string modelPath, string pythonPath, string cudaDir, bool download = false)
     {
         var args = new List<string> { command, "--device", device };
@@ -74,7 +79,7 @@ internal sealed class InstalledFeatures(string root, string dataDirectory)
         await process.WaitForExitAsync();
         var output = (await stdout).Trim();
         var error = (await stderr).Trim();
-        if (output.Length > 0 && (process.ExitCode == 0 || typeof(T) == typeof(VoicePackResult)))
+        if (output.Length > 0 && (process.ExitCode == 0 || typeof(T) == typeof(VoicePackResult) || typeof(T) == typeof(SkillSetupResult)))
         {
             return JsonSerializer.Deserialize<T>(output, CaseInsensitive)
                 ?? throw new InvalidOperationException("The operation returned no result.");
@@ -90,3 +95,4 @@ internal sealed record VerifiedUpdateDownload(long Size);
 internal sealed record InstallerDownload(string InstallerPath);
 internal sealed record VoicePackResult(bool Ok, string? Device, string? ModelPath, string? PythonPath, string? CudaDllDir, string? Error);
 internal sealed record VoiceSettings(bool Enabled, string Device, string? ModelPath, string? PythonPath, string? CudaDllDir);
+internal sealed record SkillSetupResult(bool Ok, string? Path, string Status, string? Error);

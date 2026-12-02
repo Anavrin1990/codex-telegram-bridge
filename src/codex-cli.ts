@@ -90,6 +90,8 @@ export class CodexCliBridge {
       resolveThreadStarted = resolve;
       rejectThreadStarted = reject;
     });
+    // CLI resume callers only consume completed. Keep the start error readable for new sessions without an unhandled rejection on resume.
+    void threadStarted.catch(() => {});
 
     const settleThreadStarted = (value: string | null, error?: Error): void => {
       if (threadStartedSettled) {
@@ -157,7 +159,7 @@ export class CodexCliBridge {
         });
 
         child.once("error", (error) => {
-          const asError = error instanceof Error ? error : new Error(String(error));
+          const asError = explainSpawnError(error);
           settleThreadStarted(null, asError);
           reject(asError);
         });
@@ -174,7 +176,7 @@ export class CodexCliBridge {
           });
         });
       } catch (error) {
-        const asError = error instanceof Error ? error : new Error(String(error));
+        const asError = explainSpawnError(error);
         settleThreadStarted(null, asError);
         reject(asError);
       }
@@ -189,6 +191,13 @@ export class CodexCliBridge {
       threadStarted
     };
   }
+}
+
+function explainSpawnError(error: unknown): Error {
+  if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+    return new Error("Codex CLI or its working directory was not found. Install the CLI or set CODEX_CLI_PATH to a valid codex.exe. Desktop chats do not require the CLI.", { cause: error });
+  }
+  return error instanceof Error ? error : new Error(String(error));
 }
 
 function profileToReasoning(profileId: CodexCliPromptOptions["profileId"]): string | null {
