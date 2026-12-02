@@ -99,7 +99,8 @@ try {
     Copy-DotNetLicenses
 
     foreach ($file in @('package.json', 'package-lock.json', 'LICENSE', 'README.md', '.env.example',
-            'INSTALL.md', 'SECURITY.md', 'docs/voice-pack.md', 'installer/BUILD.md',
+            'README.ru.md', 'INSTALL.md', 'INSTALL.ru.md', 'SECURITY.md', 'SECURITY.ru.md',
+            'docs/voice-pack.md', 'docs/voice-pack.en.md', 'docs/agent-skill.en.md', 'installer/BUILD.md',
             'scripts/setup-bridge.mjs', 'scripts/migrate-state.mjs', 'scripts/transcribe-faster-whisper.py',
             'scripts/voice-pack.mjs', 'scripts/voice-pack-lock.json', 'scripts/voice-pack-helper.py')) {
         Copy-PayloadFile $file

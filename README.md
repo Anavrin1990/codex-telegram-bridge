@@ -1,5 +1,7 @@
 # Codex Telegram Bridge
 
+[Русский](README.ru.md) · [Install in English](INSTALL.md) · [Установка по-русски](INSTALL.ru.md)
+
 Turn your local Codex Desktop session into a private Telegram bot that only you control.
 
 This project runs on your own Windows machine, talks to your local Codex installation, and lets you:
@@ -36,10 +38,10 @@ Nothing here is a hosted SaaS. Your machine is the server.
 - Telegram-to-Codex message forwarding
 - Codex-to-Telegram reply mirroring
 - Recents and favorites
-- Bot UI language switch: Russian / English
+- Russian and English in the Windows tray, installer, and Telegram bot
 - Usage screen for current local 5-hour and weekly Codex windows
 - File, photo, and voice uploads into the selected project
-- Local Telegram voice transcription through FFmpeg + whisper.cpp models
+- Optional local voice transcription with faster-whisper on CPU or NVIDIA; see the [voice guide](docs/voice-pack.en.md)
 - Codex-to-Telegram media mirroring for local file paths or markdown file links inside the selected project
 - Notification modes: all replies / final only / mute
 - Local persistent bot state
@@ -52,6 +54,8 @@ Download `CodexTelegramBridge-Setup-win-x64.exe` from this fork’s GitHub Relea
 Setup already includes Node.js 24 LTS and the .NET 10 desktop runtime. For a source build, see the [Windows build instructions](installer/BUILD.md).
 
 Use the tray’s **Configure Telegram…** dialog or the bundled setup command. Both use local settings that survive application updates. See [installation, agent setup, and updates](INSTALL.md).
+
+The tray follows the Windows display language (Russian or English). Right-click the icon and use **Language / Язык** to override it. The bot’s language is set separately in Telegram.
 
 Desktop routing uses the local app-tools or legacy IPC interface exposed by your Codex build. These interfaces are version-dependent. Codex must be running and signed in, and the active account must be able to open the selected project or chat. The CLI option is available from its own chat button.
 

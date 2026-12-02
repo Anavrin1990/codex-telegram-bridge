@@ -1,4 +1,4 @@
-#ifndef StageDir
+﻿#ifndef StageDir
   #error StageDir must point to a verified runtime payload
 #endif
 #ifndef AppVersion
@@ -33,8 +33,40 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[CustomMessages]
+english.Autostart=Start Codex Telegram Bridge when I sign in
+russian.Autostart=Запускать Codex Telegram Bridge при входе в Windows
+english.DedicatedFolder=Setup only writes to the dedicated per-user Codex Telegram Bridge installation folder.
+russian.DedicatedFolder=Установщик может записывать файлы только в папку Codex Telegram Bridge текущего пользователя.
+english.UnexpectedFiles=The Bridge folders contain unexpected files or links. Setup did not touch them.
+russian.UnexpectedFiles=В папках бриджа есть неожиданные файлы или ссылки. Установщик их не изменил.
+english.QuitFirst=Quit Codex Telegram Bridge from its tray menu, then retry. Codex Desktop can stay open.
+russian.QuitFirst=Выйдите из Codex Telegram Bridge через меню трея и повторите попытку. Codex Desktop можно оставить открытым.
+english.WmiCheck=Setup could not check whether Bridge is running. Restore Windows WMI and retry.
+russian.WmiCheck=Не удалось проверить, запущен ли бридж. Восстановите службу Windows WMI и повторите попытку.
+english.RecoveryFailed=Setup could not recover the previous Bridge installation. No user data was changed.
+russian.RecoveryFailed=Не удалось восстановить предыдущую установку. Данные пользователя не изменены.
+english.UnwritableFolder=The per-user installation folder is not writable.
+russian.UnwritableFolder=Нет доступа на запись в папку установки.
+english.IncompletePayload=The staged installer payload is incomplete.
+russian.IncompletePayload=Установочные файлы неполные.
+english.MoveFailed=Setup could not move the current Bridge version. It is unchanged.
+russian.MoveFailed=Не удалось переместить текущую версию бриджа. Она не изменена.
+english.ActivationRecover=Activation failed. Your old version is in the previous folder. Run Setup again to recover it.
+russian.ActivationRecover=Не удалось активировать новую версию. Старая сохранена в папке previous. Запустите установщик ещё раз, чтобы восстановить её.
+english.ActivationPreserved=Activation failed. The previous Bridge version and user data were preserved.
+russian.ActivationPreserved=Не удалось активировать новую версию. Предыдущая версия и данные пользователя сохранены.
+english.UnsafeUninstall=The installation folders are not safe to remove. No user data was changed.
+russian.UnsafeUninstall=Папки установки нельзя безопасно удалить. Данные пользователя не изменены.
+english.RemoveFailed=Bridge program files could not be removed. Quit Bridge and retry.
+russian.RemoveFailed=Не удалось удалить файлы приложения. Выйдите из бриджа и повторите попытку.
+
 [Tasks]
-Name: "autostart"; Description: "Start Codex Telegram Bridge when I sign in"; Flags: unchecked; Check: IsFreshSetup
+Name: "autostart"; Description: "{cm:Autostart}"; Flags: unchecked; Check: IsFreshSetup
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}\incoming"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
@@ -166,34 +198,34 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Current, Incoming, Previous, Owner: String;
 begin
-  Result := 'Setup only writes to the dedicated per-user Codex Telegram Bridge installation folder.';
+  Result := CustomMessage('DedicatedFolder');
   if not OwnInstallPath then exit;
   Current := ProductPath('current');
   Incoming := ProductPath('incoming');
   Previous := ProductPath('previous');
   Owner := ProductPath('.bridge-installation');
-  Result := 'The Bridge folders contain unexpected files or links. Setup did not touch them.';
+  Result := CustomMessage('UnexpectedFiles');
   if not PlainTree(Current) or not PlainTree(Incoming) or not PlainTree(Previous) then exit;
   if (DirExists(Current) and not IsRuntime(Current)) or
      (DirExists(Previous) and not IsRuntime(Previous)) or
      (DirExists(Incoming) and not FileExists(Owner)) then exit;
 
   try
-    Result := 'Quit Codex Telegram Bridge from its tray menu, then retry. Codex Desktop can stay open.';
+    Result := CustomMessage('QuitFirst');
     if ExistingRuntimeRunning then exit;
   except
     Log('Unable to check Bridge processes: ' + GetExceptionMessage);
-    Result := 'Setup could not check whether Bridge is running. Restore Windows WMI and retry.';
+    Result := CustomMessage('WmiCheck');
     exit;
   end;
 
-  Result := 'Setup could not recover the previous Bridge installation. No user data was changed.';
+  Result := CustomMessage('RecoveryFailed');
   if DirExists(Previous) and not DirExists(Current) then
     if not RenameFile(Previous, Current) then exit;
   HasOldRuntime := IsRuntime(Current);
   if not DeleteProductTree('incoming') or not DeleteProductTree('previous') then exit;
 
-  Result := 'The per-user installation folder is not writable.';
+  Result := CustomMessage('UnwritableFolder');
   if not ForceDirectories(ExpandConstant('{app}')) then exit;
   if not FileExists(Owner) then
     if not SaveStringToFile(Owner, 'Codex Telegram Bridge installation' + #13#10, False) then exit;
@@ -212,12 +244,12 @@ begin
      not FileExists(AddBackslash(Incoming) + 'BridgeTray.exe') or
      not FileExists(AddBackslash(Incoming) + 'runtime\node.exe') or
      not FileExists(AddBackslash(Incoming) + 'dist\index.js') then
-    RaiseException('The staged installer payload is incomplete.');
+    RaiseException(CustomMessage('IncompletePayload'));
   if ExistingRuntimeRunning then
-    RaiseException('Quit the Bridge tray before updating. Codex Desktop can stay open.');
+    RaiseException(CustomMessage('QuitFirst'));
   if HasOldRuntime then
     if not RenameFile(Current, Previous) then
-      RaiseException('Setup could not move the current Bridge version. It is unchanged.');
+      RaiseException(CustomMessage('MoveFailed'));
 
   #ifdef TestFailActivation
     Activated := False;
@@ -228,8 +260,8 @@ begin
   begin
     if HasOldRuntime then
       if not RenameFile(Previous, Current) then
-        RaiseException('Activation failed. Your old version is in the previous folder. Run Setup again to recover it.');
-    RaiseException('Activation failed. The previous Bridge version and user data were preserved.');
+        RaiseException(CustomMessage('ActivationRecover'));
+    RaiseException(CustomMessage('ActivationPreserved'));
   end;
 
   if not HasOldRuntime and WizardIsTaskSelected('autostart') then
@@ -243,6 +275,7 @@ var
 begin
   if Step = ssPostInstall then
   begin
+    Log('Bridge Setup language: ' + ActiveLanguage);
     try
       ActivatePayload;
     except
@@ -275,13 +308,13 @@ begin
      not PlainTree(ProductPath('current')) or not PlainTree(ProductPath('incoming')) or
      not PlainTree(ProductPath('previous')) then
   begin
-    SuppressibleMsgBox('The installation folders are not safe to remove. No user data was changed.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(CustomMessage('UnsafeUninstall'), mbError, MB_OK, IDOK);
     exit;
   end;
   try
     if ExistingRuntimeRunning then
     begin
-      SuppressibleMsgBox('Quit Codex Telegram Bridge before uninstalling. Codex Desktop can stay open.', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox(CustomMessage('QuitFirst'), mbError, MB_OK, IDOK);
       exit;
     end;
   except
@@ -300,7 +333,7 @@ begin
     if not DeleteProductTree('current') or not DeleteProductTree('incoming') or
        not DeleteProductTree('previous') then
     begin
-      SuppressibleMsgBox('Bridge program files could not be removed. Quit Bridge and retry.', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox(CustomMessage('RemoveFailed'), mbError, MB_OK, IDOK);
       Abort;
     end;
     if RegQueryStringValue(HKCU, RunKey, RunName, RunCommand) and

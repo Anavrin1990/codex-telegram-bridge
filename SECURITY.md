@@ -1,5 +1,7 @@
 # Security
 
+[По-русски](SECURITY.ru.md)
+
 The bridge gives one Telegram account access to a local Codex installation. Use your own bot, a numeric Telegram user ID, and a private chat. Enable two-step verification in Telegram and protect the Windows user profile that runs the bridge.
 
 Keep the BotFather token in a private local file outside your source checkout. The tray and setup CLI accept its file path, not the secret as a command argument. Never paste the token into an agent chat, terminal command, issue, screenshot, or workflow variable. Avoid syncing the secret file to a shared folder.

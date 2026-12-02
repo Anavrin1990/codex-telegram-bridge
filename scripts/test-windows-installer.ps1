@@ -48,7 +48,10 @@ if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Ge
     throw 'The runner is not clean; refusing to overwrite an existing Bridge installation.'
 }
 
-Invoke-Setup -Executable $setup -Case install -Extra '/TASKS=autostart'
+Invoke-Setup -Executable $setup -Case install -Extra '/TASKS=autostart','/LANG=russian'
+if (!(Select-String -LiteralPath (Join-Path $release 'install.log') -SimpleMatch 'Bridge Setup language: russian' -Quiet)) {
+    throw 'The installer did not select Russian as requested.'
+}
 & (Join-Path $PSScriptRoot 'test-release-stage.ps1') -StagePath $current
 $initialExeHash = (Get-FileHash -LiteralPath $tray -Algorithm SHA256).Hash
 if ((Get-Autostart) -ne "`"$tray`"") { throw 'Opt-in autostart was not registered.' }
@@ -65,7 +68,10 @@ if (!(Test-Path -LiteralPath $oldOnly -PathType Leaf)) { throw 'A failed update 
 
 # Turn off autostart as a user could after the original install; Setup must preserve the actual setting.
 Remove-ItemProperty -LiteralPath $runKey -Name $runName
-Invoke-Setup -Executable $setup -Case upgrade
+Invoke-Setup -Executable $setup -Case upgrade -Extra '/LANG=english'
+if (!(Select-String -LiteralPath (Join-Path $release 'upgrade.log') -SimpleMatch 'Bridge Setup language: english' -Quiet)) {
+    throw 'The installer did not select English as requested.'
+}
 Assert-ConfigAndVersion
 if (Get-Autostart) { throw 'Setup re-enabled autostart after it had been disabled.' }
 if ((Test-Path -LiteralPath $oldOnly) -or

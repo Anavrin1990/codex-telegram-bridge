@@ -20,6 +20,8 @@ internal static class Program
             var processFailures = new List<string>();
             AssertBridgeProcessMatching(processFailures);
             AssertCliOutputIsBomFree(processFailures);
+            AssertUiLanguagePreference(processFailures);
+            AssertLocalizedTrayControls(processFailures);
             if (processFailures.Count != 0)
             {
                 Console.Error.WriteLine(string.Join(Environment.NewLine, processFailures));
@@ -96,6 +98,81 @@ internal static class Program
         writer.Write(status);
         if (!output.ToArray().SequenceEqual(System.Text.Encoding.UTF8.GetBytes(status)))
             failures.Add("Tray agent CLI stdout must emit UTF-8 JSON without a byte order mark.");
+    }
+
+    private static void AssertUiLanguagePreference(List<string> failures)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bridge-ui-language-" + Guid.NewGuid().ToString("N"));
+        var type = Assembly.Load("BridgeTray").GetType("BridgeTray.UiLanguage");
+        if (type is null) { failures.Add("Russian and English tray preferences are not implemented."); return; }
+        object New(string windowsLanguage) => Activator.CreateInstance(type, root,
+            System.Globalization.CultureInfo.GetCultureInfo(windowsLanguage))!;
+        string Translate(object instance) => (string)type.GetMethod("Text")!.Invoke(instance, ["Check for updates", "Проверить обновления"])!;
+        void Select(object instance, string mode) => type.GetMethod("Select")!.Invoke(instance, [mode]);
+        try
+        {
+            var russian = New("ru-RU");
+            if (Translate(russian) != "Проверить обновления" || Directory.Exists(root))
+                failures.Add("Auto language should follow Windows without creating user-data.");
+            if (Translate(New("de-DE")) != "Check for updates")
+                failures.Add("Unsupported Windows languages should use English.");
+            Select(russian, "en");
+            if (Translate(russian) != "Check for updates" || Translate(New("ru-RU")) != "Check for updates")
+                failures.Add("English override should take effect immediately and survive restart.");
+            Select(russian, "ru");
+            if (Translate(New("en-US")) != "Проверить обновления")
+                failures.Add("Russian override should survive restart on English Windows.");
+            Select(russian, "auto");
+            if (Translate(New("en-US")) != "Check for updates" || Translate(New("ru-RU")) != "Проверить обновления")
+                failures.Add("Returning to system language should clear the override.");
+            File.WriteAllText(Path.Combine(root, "tray-language"), "unknown-language");
+            if (Translate(New("ru-RU")) != "Проверить обновления")
+                failures.Add("Invalid preferences should fall back to the Windows language.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private static void AssertLocalizedTrayControls(List<string> failures)
+    {
+        var assembly = Assembly.Load("BridgeTray");
+        var root = Path.Combine(Path.GetTempPath(), "bridge-localized-controls-" + Guid.NewGuid().ToString("N"));
+        using var runtime = (IDisposable)Create(assembly, "BridgeTray.BridgeRuntimeManager", root, false);
+        using var form = (Form)Create(assembly, "BridgeTray.BridgeControlForm", runtime,
+            Create(assembly, "BridgeTray.CodexDesktopManager"), Create(assembly, "BridgeTray.AutostartManager"));
+        var type = form.GetType();
+        var menu = (ContextMenuStrip)type.GetField("_trayMenu", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        var icon = (NotifyIcon)type.GetField("_trayIcon", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        icon.Visible = false;
+        try
+        {
+            var status = Create(assembly, "BridgeTray.TrayStatusSnapshot", true, true, 1, true, 1, 1);
+            type.GetMethod("UpdateStatus")!.Invoke(form, [status]);
+            var language = menu.Items.OfType<ToolStripMenuItem>().Single(x => x.Text?.Contains("Language") == true);
+            language.DropDownItems.OfType<ToolStripMenuItem>().Single(x => x.Text == "Русский").PerformClick();
+            if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Бридж: работает (1)") ||
+                !menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Открыть окно") ||
+                !Descendants(form).OfType<Button>().Any(x => x.Text == "Остановить бридж"))
+                failures.Add("Russian locale did not update the live tray menu, status and form buttons.");
+            foreach (var button in Descendants(form).OfType<Button>())
+                if (TextRenderer.MeasureText(button.Text, button.Font).Width > button.ClientSize.Width)
+                    failures.Add($"Localized button '{button.Text}' is clipped.");
+
+            language.DropDownItems.OfType<ToolStripMenuItem>().Single(x => x.Text == "English").PerformClick();
+            if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Bridge: running (1)") ||
+                !Descendants(form).OfType<Button>().Any(x => x.Text == "Stop bridge"))
+                failures.Add("English locale did not restore the live tray menu and form buttons.");
+        }
+        finally
+        {
+            type.GetMethod("OnFormClosed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)!.Invoke(form, null);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+
+        static IEnumerable<Control> Descendants(Control control) => control.Controls.Cast<Control>()
+            .SelectMany(child => Descendants(child).Prepend(child));
     }
 
     private static int RunRuntimeLayoutTests()

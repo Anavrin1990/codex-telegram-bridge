@@ -1,5 +1,7 @@
 # Windows installation
 
+[Инструкция по-русски](INSTALL.ru.md) · [Back to README](README.md)
+
 ## Set up the tray app
 
 1. Install and sign in to Codex Desktop using the Windows account that will run the bridge.
@@ -7,6 +9,8 @@
 3. Create your own Telegram bot with ``/newbot`` in the official [@BotFather](https://t.me/BotFather) chat. Keep its token on your computer. See [Telegram’s BotFather guide](https://core.telegram.org/bots/features#botfather).
 4. From the tray icon, open **Configure Telegram…**. Select the local text file that contains the token and supply your numeric Telegram user ID. If you do not know the ID, use the lookup below.
 5. Start the bridge. Send ``/start`` in the private chat with your bot. Select a project and a chat, then send a short message to verify the reply arrives. Use **Voice recognition…** if you want optional local transcription.
+
+Right-click the tray icon and open **Language / Язык** to choose English or Russian. **Windows default** uses the display language (English for languages other than Russian). The change takes effect immediately and does not restart the bridge. In Telegram, use the bot’s own language setting.
 
 ## Configure from PowerShell or through a local agent
 
@@ -50,7 +54,7 @@ Desktop and CLI are independent. For Desktop chats, install and sign in to the C
 
 ## Optional Codex skill
 
-In the tray, open **Codex skill** to install into Codex's standard user directory, choose a different skills directory, or open the bundled `SKILL.md` for manual copying. The bridge works without the skill. See [agent-skill.md](docs/agent-skill.md) for manual and CLI options.
+In the tray, open **Codex skill** to install into Codex's standard user directory, choose a different skills directory, or open the bundled `SKILL.md` for manual copying. The bridge works without the skill. See the [skill guide](docs/agent-skill.en.md) for manual and CLI options and the [voice guide](docs/voice-pack.en.md) for CPU and NVIDIA options.
 
 ## Build from source
 

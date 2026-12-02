@@ -1,3 +1,5 @@
+[English](voice-pack.en.md) · [Установка бриджа](../INSTALL.ru.md)
+
 Голосовые в Telegram Bridge можно включить отдельно на Windows x64. Достаточно CPU. Для NVIDIA нужен уже установленный драйвер, совместимый с CUDA 12, и видеокарта с поддержкой FP16. Пакет не устанавливает драйвер и не меняет системный `PATH`.
 
 1. Проверьте, что уже есть: `node scripts/voice-pack.mjs probe --device cpu`. Bridge ищет модель только среди известных репозиториев в `%USERPROFILE%\.cache\huggingface\hub`. Он использует найденную модель прямо из кеша. Для другой папки передайте `--model-path` с абсолютным путём к модели faster-whisper/CTranslate2. В ней должны лежать `model.bin`, `config.json`, `tokenizer.json` и `vocabulary.txt` или `vocabulary.json`. GGML, GGUF и модели PyTorch не подходят.

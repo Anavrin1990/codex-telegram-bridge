@@ -9,10 +9,10 @@ internal sealed class BridgeControlForm : Form
     private readonly AutostartManager _autostart;
     private readonly Label _autostartValue = new();
     private readonly Label _bridgeValue = new();
-    private readonly ToolStripMenuItem _bridgeStatusItem = new("Bridge: checking") { Enabled = false };
+    private readonly ToolStripMenuItem _bridgeStatusItem = new() { Enabled = false };
     private readonly CodexDesktopManager _codex;
     private readonly Label _codexValue = new();
-    private readonly ToolStripMenuItem _codexStatusItem = new("Codex: checking") { Enabled = false };
+    private readonly ToolStripMenuItem _codexStatusItem = new() { Enabled = false };
     private readonly BridgeRuntimeManager _runtime;
     private readonly InstalledFeatures? _features;
     private readonly System.Windows.Forms.Timer _statusTimer;
@@ -20,7 +20,11 @@ internal sealed class BridgeControlForm : Form
     private bool _checkingUpdates;
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _trayMenu;
-    private readonly ToolStripMenuItem _toggleAutostartItem = new("Autostart: checking");
+    private readonly ToolStripMenuItem _toggleAutostartItem = new();
+    private readonly UiLanguage _language;
+    private readonly List<Action> _localize = [];
+    private readonly Dictionary<string, ToolStripMenuItem> _languageItems = [];
+    private TrayStatusSnapshot? _snapshot;
     private readonly Button _openLogsButton = new();
     private readonly Button _startBridgeButton = new();
     private readonly Button _startCodexButton = new();
@@ -34,13 +38,14 @@ internal sealed class BridgeControlForm : Form
         AutostartManager autostart)
     {
         _runtime = runtime;
+        _language = new(runtime.DataDirectory, System.Globalization.CultureInfo.CurrentUICulture);
         _features = runtime.IsInstalled ? new(runtime.BridgeRoot, runtime.DataDirectory) : null;
         _codex = codex;
         _autostart = autostart;
 
         Icon = TrayIconFactory.CreateIcon();
         Text = "Codex Telegram Bridge";
-        ClientSize = new Size(480, 260);
+        ClientSize = new Size(530, 260);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -59,6 +64,7 @@ internal sealed class BridgeControlForm : Form
             ContextMenuStrip = _trayMenu
         };
         _trayIcon.DoubleClick += (_, _) => ShowWindow();
+        RefreshLanguage();
 
         _statusTimer = new System.Windows.Forms.Timer { Interval = 5000 };
         _statusTimer.Tick += async (_, _) => await SynchronizeAndRefreshStatusSafeAsync();
@@ -83,22 +89,63 @@ internal sealed class BridgeControlForm : Form
 
     public void UpdateStatus(TrayStatusSnapshot snapshot)
     {
+        _snapshot = snapshot;
         _bridgeValue.Text = snapshot.BridgeRunning
-            ? $"Running ({snapshot.BridgeProcessCount})"
-            : "Stopped";
+            ? T($"Running ({snapshot.BridgeProcessCount})", $"Работает ({snapshot.BridgeProcessCount})")
+            : T("Stopped", "Остановлен");
         _codexValue.Text = snapshot.CodexRunning
-            ? $"Running ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})"
-            : "Stopped";
-        _autostartValue.Text = snapshot.AutostartEnabled ? "Enabled" : "Disabled";
-        _toggleAutostartButton.Text = snapshot.AutostartEnabled ? "Disable autostart" : "Enable autostart";
+            ? T($"Running ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})", $"Работает ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})")
+            : T("Stopped", "Остановлен");
+        _autostartValue.Text = snapshot.AutostartEnabled ? T("Enabled", "Включена") : T("Disabled", "Выключена");
+        _toggleAutostartButton.Text = snapshot.AutostartEnabled ? T("Disable autostart", "Выключить автозапуск") : T("Enable autostart", "Включить автозапуск");
         _bridgeStatusItem.Text = snapshot.BridgeRunning
-            ? $"Bridge: running ({snapshot.BridgeProcessCount})"
-            : "Bridge: stopped";
+            ? T($"Bridge: running ({snapshot.BridgeProcessCount})", $"Бридж: работает ({snapshot.BridgeProcessCount})")
+            : T("Bridge: stopped", "Бридж: остановлен");
         _codexStatusItem.Text = snapshot.CodexRunning
-            ? $"Codex: running ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})"
-            : "Codex: stopped";
-        _toggleAutostartItem.Text = snapshot.AutostartEnabled ? "Disable autostart" : "Enable autostart";
-        _trayIcon.Text = snapshot.BridgeRunning ? "Codex Telegram Bridge: running" : "Codex Telegram Bridge: stopped";
+            ? T($"Codex: running ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})", $"Codex: работает ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})")
+            : T("Codex: stopped", "Codex: остановлен");
+        _toggleAutostartItem.Text = _toggleAutostartButton.Text;
+        _trayIcon.Text = snapshot.BridgeRunning ? T("Codex Telegram Bridge: running", "Codex Telegram Bridge: работает")
+            : T("Codex Telegram Bridge: stopped", "Codex Telegram Bridge: остановлен");
+    }
+
+    private string T(string en, string ru) => _language.Text(en, ru);
+
+    private static string WithDetail(string message, string? detail) => string.IsNullOrWhiteSpace(detail) ? message : message + "\n\n" + detail;
+
+    private void ReportError(Exception error) => _trayIcon.ShowBalloonTip(3500, Text,
+        WithDetail(T("The operation failed.", "Не удалось выполнить действие."), error.Message), ToolTipIcon.Error);
+
+    private void Bind(Control control, string en, string ru) => _localize.Add(() => control.Text = T(en, ru));
+    private void Bind(ToolStripItem item, string en, string ru) => _localize.Add(() => item.Text = T(en, ru));
+
+    private Label UiLabel(string en, string ru)
+    {
+        var label = new Label { AutoSize = true, Anchor = AnchorStyles.Left };
+        Bind(label, en, ru);
+        return label;
+    }
+
+    private void RefreshLanguage()
+    {
+        foreach (var apply in _localize) apply();
+        foreach (var choice in _languageItems) choice.Value.Checked = choice.Key == _language.Mode;
+        if (_snapshot is { } snapshot) UpdateStatus(snapshot);
+        else
+        {
+            _bridgeStatusItem.Text = T("Bridge: checking", "Бридж: проверка");
+            _codexStatusItem.Text = T("Codex: checking", "Codex: проверка");
+            _toggleAutostartItem.Text = T("Autostart: checking", "Автозагрузка: проверка");
+        }
+    }
+
+    private void SelectLanguage(string mode)
+    {
+        try { _language.Select(mode); RefreshLanguage(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(T("Could not save the language setting.", "Не удалось сохранить язык интерфейса.") + "\n\n" + error.Message, Text);
+        }
     }
 
     private void BuildUi()
@@ -113,35 +160,35 @@ internal sealed class BridgeControlForm : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        AddValueRow(layout, 0, "Bridge", _bridgeValue);
-        AddValueRow(layout, 1, "Codex", _codexValue);
-        AddValueRow(layout, 2, "Autostart", _autostartValue);
+        AddValueRow(layout, 0, UiLabel("Bridge", "Бридж"), _bridgeValue);
+        AddValueRow(layout, 1, UiLabel("Codex", "Codex"), _codexValue);
+        AddValueRow(layout, 2, UiLabel("Autostart", "Автозагрузка"), _autostartValue);
 
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         var bridgeButtons = BuildButtonsPanel(_startBridgeButton, _stopBridgeButton);
-        _startBridgeButton.Text = "Start bridge";
-        _stopBridgeButton.Text = "Stop bridge";
+        Bind(_startBridgeButton, "Start bridge", "Запустить бридж");
+        Bind(_stopBridgeButton, "Stop bridge", "Остановить бридж");
         _startBridgeButton.Click += async (_, _) => await RunActionAsync(StartBridgeAsync);
         _stopBridgeButton.Click += async (_, _) => await RunActionAsync(StopBridgeAsync);
-        layout.Controls.Add(new Label { Text = "Bridge", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 3);
+        layout.Controls.Add(UiLabel("Bridge", "Бридж"), 0, 3);
         layout.Controls.Add(bridgeButtons, 1, 3);
 
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         var codexButtons = BuildButtonsPanel(_startCodexButton, _stopCodexButton);
-        _startCodexButton.Text = "Start Codex";
-        _stopCodexButton.Text = "Stop Codex";
+        Bind(_startCodexButton, "Start Codex", "Запустить Codex");
+        Bind(_stopCodexButton, "Stop Codex", "Остановить Codex");
         _startCodexButton.Click += async (_, _) => await RunActionAsync(StartCodexAsync);
         _stopCodexButton.Click += async (_, _) => await RunActionAsync(StopCodexAsync);
-        layout.Controls.Add(new Label { Text = "Codex", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 4);
+        layout.Controls.Add(UiLabel("Codex", "Codex"), 0, 4);
         layout.Controls.Add(codexButtons, 1, 4);
 
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         var toolsButtons = BuildButtonsPanel(_toggleAutostartButton, _openLogsButton);
-        _toggleAutostartButton.Text = "Toggle autostart";
-        _openLogsButton.Text = "Open logs";
+        Bind(_toggleAutostartButton, "Toggle autostart", "Переключить автозапуск");
+        Bind(_openLogsButton, "Open logs", "Открыть журнал");
         _toggleAutostartButton.Click += async (_, _) => await RunActionAsync(ToggleAutostartAsync);
         _openLogsButton.Click += async (_, _) => await RunActionAsync(OpenLogsAsync);
-        layout.Controls.Add(new Label { Text = "Tools", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 5);
+        layout.Controls.Add(UiLabel("Tools", "Инструменты"), 0, 5);
         layout.Controls.Add(toolsButtons, 1, 5);
 
         Controls.Add(layout);
@@ -150,29 +197,31 @@ internal sealed class BridgeControlForm : Form
     private ContextMenuStrip BuildTrayMenu()
     {
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Show", null, (_, _) => ShowWindow());
+        void Add(ToolStripItemCollection items, string en, string ru, EventHandler click) => Bind(items.Add("", null, click), en, ru);
+        Add(menu.Items, "Show", "Открыть окно", (_, _) => ShowWindow());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_bridgeStatusItem);
         menu.Items.Add(_codexStatusItem);
         menu.Items.Add(_toggleAutostartItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Start bridge", null, async (_, _) => await RunActionAsync(StartBridgeAsync));
-        menu.Items.Add("Stop bridge", null, async (_, _) => await RunActionAsync(StopBridgeAsync));
-        menu.Items.Add("Start Codex", null, async (_, _) => await RunActionAsync(StartCodexAsync));
-        menu.Items.Add("Stop Codex", null, async (_, _) => await RunActionAsync(StopCodexAsync));
-        menu.Items.Add("Open bridge logs", null, async (_, _) => await RunActionAsync(OpenLogsAsync));
+        Add(menu.Items, "Start bridge", "Запустить бридж", async (_, _) => await RunActionAsync(StartBridgeAsync));
+        Add(menu.Items, "Stop bridge", "Остановить бридж", async (_, _) => await RunActionAsync(StopBridgeAsync));
+        Add(menu.Items, "Start Codex", "Запустить Codex", async (_, _) => await RunActionAsync(StartCodexAsync));
+        Add(menu.Items, "Stop Codex", "Остановить Codex", async (_, _) => await RunActionAsync(StopCodexAsync));
+        Add(menu.Items, "Open bridge logs", "Открыть журнал бриджа", async (_, _) => await RunActionAsync(OpenLogsAsync));
         if (_features is not null)
         {
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Configure Telegram…", null, async (_, _) => await RunActionAsync(ConfigureTelegramAsync));
-            menu.Items.Add("Voice recognition…", null, async (_, _) => await RunActionAsync(ConfigureVoiceAsync));
-            menu.Items.Add("Check for updates…", null, async (_, _) => await CheckForUpdatesAsync(true));
+            Add(menu.Items, "Configure Telegram…", "Настроить Telegram…", async (_, _) => await RunActionAsync(ConfigureTelegramAsync));
+            Add(menu.Items, "Voice recognition…", "Распознавание речи…", async (_, _) => await RunActionAsync(ConfigureVoiceAsync));
+            Add(menu.Items, "Check for updates…", "Проверить обновления…", async (_, _) => await CheckForUpdatesAsync(true));
             if (File.Exists(_features.SkillFile))
             {
-                var skill = new ToolStripMenuItem("Codex skill");
-                skill.DropDownItems.Add("Install for Codex…", null, async (_, _) => await RunActionAsync(() => InstallSkillAsync(null)));
-                skill.DropDownItems.Add("Choose a skills folder…", null, async (_, _) => await RunActionAsync(InstallSkillToFolderAsync));
-                skill.DropDownItems.Add("Open SKILL.md to copy manually", null, async (_, _) => await RunActionAsync(() =>
+                var skill = new ToolStripMenuItem();
+                Bind(skill, "Codex skill", "Навык для Codex");
+                Add(skill.DropDownItems, "Install for Codex…", "Установить для Codex…", async (_, _) => await RunActionAsync(() => InstallSkillAsync(null)));
+                Add(skill.DropDownItems, "Choose a skills folder…", "Выбрать папку навыков…", async (_, _) => await RunActionAsync(InstallSkillToFolderAsync));
+                Add(skill.DropDownItems, "Open SKILL.md to copy manually", "Открыть SKILL.md для копирования", async (_, _) => await RunActionAsync(() =>
                 {
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_features.SkillFile) { UseShellExecute = true });
                     return Task.CompletedTask;
@@ -181,14 +230,25 @@ internal sealed class BridgeControlForm : Form
             }
         }
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit", null, async (_, _) => await ExitAsync());
+        var languages = new ToolStripMenuItem();
+        Bind(languages, "Language / Язык", "Язык / Language");
+        foreach (var (mode, en, ru) in new[] { ("auto", "Windows default", "Как в Windows"), ("ru", "Русский", "Русский"), ("en", "English", "English") })
+        {
+            var item = new ToolStripMenuItem();
+            Bind(item, en, ru);
+            item.Click += (_, _) => SelectLanguage(mode);
+            languages.DropDownItems.Add(item);
+            _languageItems.Add(mode, item);
+        }
+        menu.Items.Add(languages);
+        Add(menu.Items, "Exit", "Выйти", async (_, _) => await ExitAsync());
         return menu;
     }
 
-    private static void AddValueRow(TableLayoutPanel layout, int row, string title, Label value)
+    private static void AddValueRow(TableLayoutPanel layout, int row, Label title, Label value)
     {
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        layout.Controls.Add(new Label { Text = title, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+        layout.Controls.Add(title, 0, row);
         value.AutoSize = true;
         value.Anchor = AnchorStyles.Left;
         layout.Controls.Add(value, 1, row);
@@ -196,8 +256,8 @@ internal sealed class BridgeControlForm : Form
 
     private static TableLayoutPanel BuildButtonsPanel(Button leftButton, Button rightButton)
     {
-        leftButton.Width = 140;
-        rightButton.Width = 140;
+        leftButton.Width = 174;
+        rightButton.Width = 174;
         leftButton.Height = 30;
         rightButton.Height = 30;
 
@@ -207,8 +267,8 @@ internal sealed class BridgeControlForm : Form
             ColumnCount = 2,
             RowCount = 1
         };
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         panel.Controls.Add(leftButton, 0, 0);
         panel.Controls.Add(rightButton, 1, 0);
         return panel;
@@ -230,7 +290,7 @@ internal sealed class BridgeControlForm : Form
         }
         catch (Exception error)
         {
-            _trayIcon.ShowBalloonTip(3500, "Codex Telegram Bridge", error.Message, ToolTipIcon.Error);
+            ReportError(error);
         }
         finally
         {
@@ -253,7 +313,8 @@ internal sealed class BridgeControlForm : Form
             if (_features is null || File.Exists(_runtime.EnvironmentFilePath))
                 await RunActionAsync(StartBridgeAsync);
             else
-                _trayIcon.ShowBalloonTip(5000, "Codex Telegram Bridge", "Right-click the tray icon and choose Configure Telegram to get started.", ToolTipIcon.Info);
+                _trayIcon.ShowBalloonTip(5000, Text, T("Right-click the tray icon and choose Configure Telegram to get started.",
+                    "Щёлкните правой кнопкой по значку в трее и выберите «Настроить Telegram»."), ToolTipIcon.Info);
             if (!_exiting)
             {
                 _statusTimer.Start();
@@ -262,7 +323,7 @@ internal sealed class BridgeControlForm : Form
         }
         catch (Exception error)
         {
-            _trayIcon.ShowBalloonTip(3500, "Codex Telegram Bridge", error.Message, ToolTipIcon.Error);
+            ReportError(error);
         }
     }
 
@@ -315,7 +376,7 @@ internal sealed class BridgeControlForm : Form
             SetButtonsEnabled(true);
             _statusTimer.Start();
             if (_features is not null) _updateTimer.Start();
-            _trayIcon.ShowBalloonTip(3500, "Codex Telegram Bridge", error.Message, ToolTipIcon.Error);
+            ReportError(error);
         }
     }
 
@@ -330,14 +391,18 @@ internal sealed class BridgeControlForm : Form
         if (_features is null) return;
         if (File.Exists(_runtime.EnvironmentFilePath))
         {
-            MessageBox.Show("Telegram is already configured. Stop the bridge and follow the guide if you need to change the token.", Text);
+            MessageBox.Show(T("Telegram is already configured. Stop the bridge and follow the guide if you need to change the token.",
+                "Telegram уже настроен. Чтобы сменить токен, остановите бридж и следуйте инструкции."), Text);
             return;
         }
-        if (MessageBox.Show("Create a private bot with @BotFather, save its token in a local text file, and have your numeric Telegram user ID ready. Never paste the token into a chat.", Text,
+        if (MessageBox.Show(T("Create a private bot with @BotFather, save its token in a local text file, and have your numeric Telegram user ID ready. Never paste the token into a chat.",
+            "Создайте бота через @BotFather, сохраните токен в локальный текстовый файл и подготовьте свой числовой ID в Telegram. Не отправляйте токен в чат."), Text,
             MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
-        using var dialog = new OpenFileDialog { Title = "Choose your local Telegram bot token file", Filter = "Text files|*.txt|All files|*.*" };
+        using var dialog = new OpenFileDialog { Title = T("Choose your local Telegram bot token file", "Выберите локальный файл с токеном Telegram"),
+            Filter = T("Text files|*.txt|All files|*.*", "Текстовые файлы|*.txt|Все файлы|*.*") };
         if (dialog.ShowDialog() != DialogResult.OK) return;
-        var id = Microsoft.VisualBasic.Interaction.InputBox("Enter your numeric Telegram user ID (not your @username). See INSTALL.md if you don't know it.", Text).Trim();
+        var id = Microsoft.VisualBasic.Interaction.InputBox(T("Enter your numeric Telegram user ID (not your @username). See INSTALL.md if you don't know it.",
+            "Введите числовой ID пользователя Telegram, а не @имя. Как узнать ID: INSTALL.ru.md."), Text).Trim();
         if (id.Length == 0) return;
         await _features.ConfigureTelegramAsync(dialog.FileName, id);
         await StartBridgeAsync();
@@ -347,7 +412,7 @@ internal sealed class BridgeControlForm : Form
     {
         if (_features is not null)
         {
-            using var form = new VoiceSetupForm(_features);
+            using var form = new VoiceSetupForm(_features, _language);
             form.ShowDialog();
         }
         return Task.CompletedTask;
@@ -355,7 +420,8 @@ internal sealed class BridgeControlForm : Form
 
     private async Task InstallSkillToFolderAsync()
     {
-        using var dialog = new FolderBrowserDialog { Description = "Choose your Codex skills folder (a telegram-bridge subfolder will be created)." };
+        using var dialog = new FolderBrowserDialog { Description = T("Choose your Codex skills folder (a telegram-bridge subfolder will be created).",
+            "Выберите папку навыков Codex. В ней появится подпапка telegram-bridge.") };
         if (dialog.ShowDialog() == DialogResult.OK) await InstallSkillAsync(dialog.SelectedPath);
     }
 
@@ -365,15 +431,18 @@ internal sealed class BridgeControlForm : Form
         var preview = await _features.SkillAsync("preview", folder);
         if (!preview.Ok || preview.Status == "conflict" || preview.Status == "already-installed")
         {
-            var notice = preview.Error ?? (preview.Status == "already-installed" ? "This skill is already installed." : "The existing skill was not changed.");
+            var notice = preview.Status == "already-installed" ? T("This skill is already installed.", "Навык уже установлен.")
+                : WithDetail(T("The existing skill was not changed.", "Существующий навык не изменён."), preview.Error);
             MessageBox.Show(notice + "\n" + preview.Path, Text);
             return;
         }
-        if (MessageBox.Show($"Copy the optional Telegram Bridge skill to:\n{preview.Path}\n\nExisting skills will not be overwritten.", Text,
+        if (MessageBox.Show(T($"Copy the optional Telegram Bridge skill to:\n{preview.Path}\n\nExisting skills will not be overwritten.",
+            $"Скопировать навык Telegram Bridge в папку:\n{preview.Path}\n\nСуществующие навыки не будут перезаписаны."), Text,
             MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         var result = await _features.SkillAsync("install", folder);
-        MessageBox.Show(result.Ok ? $"Skill installed at {result.Path}. Start a new Codex chat if it does not appear." :
-            result.Error ?? "The skill was not installed.", Text);
+        MessageBox.Show(result.Ok ? T($"Skill installed at {result.Path}. Start a new Codex chat if it does not appear.",
+            $"Навык установлен: {result.Path}. Если он не появился, откройте новый чат Codex.") :
+            WithDetail(T("The skill was not installed.", "Не удалось установить навык."), result.Error), Text);
     }
 
     private async Task CheckForUpdatesAsync(bool interactive)
@@ -386,34 +455,40 @@ internal sealed class BridgeControlForm : Form
             if (_exiting || IsDisposed) return;
             if (result.Release is not { } release)
             {
-                if (interactive) MessageBox.Show($"Installed version: {result.Version}. No newer stable release was found.", Text);
+                if (interactive) MessageBox.Show(T($"Installed version: {result.Version}. No newer stable release was found.",
+                    $"Установлена версия {result.Version}. Более свежего стабильного выпуска нет."), Text);
                 return;
             }
             if (!interactive)
             {
-                _trayIcon.ShowBalloonTip(5000, Text, $"Version {release.Version} is available. Right-click and choose Check for updates.", ToolTipIcon.Info);
+                _trayIcon.ShowBalloonTip(5000, Text, T($"Version {release.Version} is available. Right-click and choose Check for updates.",
+                    $"Доступна версия {release.Version}. В меню трея выберите «Проверить обновления»."), ToolTipIcon.Info);
                 return;
             }
             if (release.Download is null)
             {
-                if (MessageBox.Show($"Version {release.Version} is available, but no verifiable installer was found. Open its release notes?", Text,
+                if (MessageBox.Show(T($"Version {release.Version} is available, but no verifiable installer was found. Open its release notes?",
+                    $"Доступна версия {release.Version}, но проверить её установщик не удалось. Открыть страницу выпуска?"), Text,
                     MessageBoxButtons.YesNo) == DialogResult.Yes)
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(release.Page) { UseShellExecute = true });
                 return;
             }
             var size = (release.Download.Size / (1024.0 * 1024)).ToString("0");
-            if (MessageBox.Show($"Version {release.Version} is available ({size} MiB). Download the installer? It will not run automatically.", Text,
+            if (MessageBox.Show(T($"Version {release.Version} is available ({size} MiB). Download the installer? It will not run automatically.",
+                $"Доступна версия {release.Version} ({size} МиБ). Скачать установщик? Он не запустится автоматически."), Text,
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             var download = await _features.DownloadAsync(release.Version);
             if (_exiting || IsDisposed) return;
-            if (MessageBox.Show("Installer downloaded and verified against the release checksum. To install, exit the tray, then run the installer yourself. Open its folder now?",
+            if (MessageBox.Show(T("Installer downloaded and verified against the release checksum. To install, exit the tray, then run the installer yourself. Open its folder now?",
+                "Установщик скачан, контрольная сумма совпала. Чтобы обновиться, выйдите из трея и запустите установщик вручную. Открыть его папку?"),
                 Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.GetDirectoryName(download.InstallerPath)!) { UseShellExecute = true });
         }
         catch (Exception error)
         {
             if (interactive && !_exiting && !IsDisposed)
-                MessageBox.Show(error.Message, "Update check failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(WithDetail(T("Could not check for updates.", "Не удалось проверить обновления."), error.Message), Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally { _checkingUpdates = false; }
     }
@@ -449,7 +524,7 @@ internal sealed class BridgeControlForm : Form
         }
         catch (Exception error)
         {
-            _trayIcon.ShowBalloonTip(3500, "Codex Telegram Bridge", error.Message, ToolTipIcon.Error);
+            ReportError(error);
         }
         finally
         {

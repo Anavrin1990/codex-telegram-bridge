@@ -13,7 +13,8 @@ $required = @(
     'scripts/voice-pack.mjs', 'scripts/voice-pack-lock.json', 'scripts/voice-pack-helper.py',
     'node_modules/dotenv/package.json', 'node_modules/dotenv/LICENSE',
     'licenses/dotnet-runtime-LICENSE.txt', 'licenses/dotnet-runtime-NOTICES.txt',
-    'licenses/dotnet-windowsdesktop-LICENSE.txt', 'LICENSE', 'INSTALL.md', 'SECURITY.md', 'docs/voice-pack.md'
+    'licenses/dotnet-windowsdesktop-LICENSE.txt', 'LICENSE', 'INSTALL.md', 'INSTALL.ru.md',
+    'README.ru.md', 'SECURITY.md', 'SECURITY.ru.md', 'docs/voice-pack.md', 'docs/voice-pack.en.md', 'docs/agent-skill.en.md'
 )
 foreach ($item in $required) {
     if (!(Test-Path -LiteralPath (Join-Path $stage $item) -PathType Leaf)) {
