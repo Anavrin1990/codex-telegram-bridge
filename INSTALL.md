@@ -86,7 +86,7 @@ Agents can use the same checker and downloader. The first command is read-only; 
 ```powershell
 $tray = Join-Path $install 'BridgeTray.exe'
 & $tray --check-updates
-& $tray --download-update '1.1.1'  # example: use the version the owner approved
+& $tray --download-update '1.1.2'  # example: use the version the owner approved
 ```
 
 Autostart is available from the tray menu and control window, or via `--autostart-on` / `--autostart-off`. `--status-json` reports its state.

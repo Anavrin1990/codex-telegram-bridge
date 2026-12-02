@@ -61,11 +61,11 @@ internal sealed class InstalledFeatures(string root, string dataDirectory)
 
     private async Task<T> RunJsonAsync<T>(string script, params string[] arguments)
     {
-        Directory.CreateDirectory(dataDirectory);
         var start = new ProcessStartInfo
         {
             FileName = Path.Combine(root, "runtime", "node.exe"),
-            WorkingDirectory = dataDirectory,
+            // Read-only commands (check, preview) must not pre-create user-data before a legacy migration.
+            WorkingDirectory = Directory.Exists(dataDirectory) ? dataDirectory : root,
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardOutput = true,
