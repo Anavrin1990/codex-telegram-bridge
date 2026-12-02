@@ -32,7 +32,11 @@ test('probe recognizes an official cached model in place without creating the vo
   const cached = model(path.join(home, '.cache', 'huggingface', 'hub', 'models--Systran--faster-whisper-small', 'snapshots', 'c'.repeat(40)));
   const { status, result } = run('probe', '--device', 'cpu');
   assert.equal(status, 1);
-  assert.equal(path.relative(fs.realpathSync(cached), fs.realpathSync(result.modelPath)), '');
+  // Windows can spell one directory differently even after realpath (e.g. an 8.3 temp path).
+  const cachedId = fs.statSync(cached, { bigint: true });
+  const probedId = fs.statSync(result.modelPath, { bigint: true });
+  assert.ok(probedId.isDirectory());
+  assert.deepEqual([probedId.dev, probedId.ino], [cachedId.dev, cachedId.ino]);
   assert.equal(result.modelSource, 'cache');
   assert.deepEqual(result.missing, ['runtime']);
   assert.equal(fs.existsSync(voiceDir), false);
