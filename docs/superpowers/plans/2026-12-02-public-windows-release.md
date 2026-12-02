@@ -14,3 +14,5 @@ On Windows, sandboxed Git can fail in MSYS with `NtCreateDirectoryObject ... 0xC
 Windows CI may expose temporary folders through 8.3 aliases. When a tested API intentionally returns a real path, canonicalize the expected fixture with `realpath` too; a lowercase string comparison cannot resolve a short-name alias.
 
 Run the full Windows suite in a native shell if the restricted sandbox blocks the Desktop test server with loopback `EACCES` or fixtures with junction `EPERM`. Keep those tests enabled.
+
+If piping tray 1.1.3 JSON to PowerShell reports an unexpected character at position 0, strip leading U+FEFF or run the bundled Node updater directly. Tray 1.1.4 uses BOM-free UTF-8 on the attached console; the layout suite asserts its raw bytes.

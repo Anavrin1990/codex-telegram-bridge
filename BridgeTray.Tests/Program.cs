@@ -19,6 +19,7 @@ internal static class Program
         {
             var processFailures = new List<string>();
             AssertBridgeProcessMatching(processFailures);
+            AssertCliOutputIsBomFree(processFailures);
             if (processFailures.Count != 0)
             {
                 Console.Error.WriteLine(string.Join(Environment.NewLine, processFailures));
@@ -83,6 +84,18 @@ internal static class Program
 
         Console.WriteLine("BridgeTray integration tests passed.");
         return 0;
+    }
+
+    private static void AssertCliOutputIsBomFree(List<string> failures)
+    {
+        var native = Assembly.Load("BridgeTray").GetType("BridgeTray.NativeConsole")!;
+        var createWriter = native.GetMethod("CreateWriter", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var output = new MemoryStream();
+        using var writer = (StreamWriter)createWriter.Invoke(null, [output])!;
+        const string status = "{\"status\":\"Готово\"}";
+        writer.Write(status);
+        if (!output.ToArray().SequenceEqual(System.Text.Encoding.UTF8.GetBytes(status)))
+            failures.Add("Tray agent CLI stdout must emit UTF-8 JSON without a byte order mark.");
     }
 
     private static int RunRuntimeLayoutTests()

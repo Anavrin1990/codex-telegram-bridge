@@ -16,9 +16,11 @@ internal static class NativeConsole
 
         var standardOutput = Console.OpenStandardOutput();
         var standardError = Console.OpenStandardError();
-        Console.SetOut(new StreamWriter(standardOutput, Encoding.UTF8) { AutoFlush = true });
-        Console.SetError(new StreamWriter(standardError, Encoding.UTF8) { AutoFlush = true });
+        Console.SetOut(CreateWriter(standardOutput));
+        Console.SetError(CreateWriter(standardError));
     }
+
+    internal static StreamWriter CreateWriter(Stream output) => new(output, new UTF8Encoding(false)) { AutoFlush = true };
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
