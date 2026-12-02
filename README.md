@@ -9,11 +9,12 @@ This project runs on your own Windows machine, talks to your local Codex install
 - create new chats from Telegram
 - send messages from Telegram into Codex
 - mirror Codex replies back into Telegram
-- send files, images, and voice messages from Telegram into the selected project
+- send files and images from Telegram into the selected project, and forward voice transcripts to Codex
 - send Codex-created local files, images, and OGG/Opus voice files back to Telegram
 - view recent chats, favorites, settings, language, and usage windows
+- run the bridge from a lightweight Windows tray app with autostart and status controls
 
-This is designed for personal self-hosting. Every user should create their own Telegram bot with `@BotFather`, use their own token, and configure their own Telegram username or numeric user ID.
+Create your own bot with `@BotFather` and restrict it to your numeric Telegram user ID. This fork is for personal and other non-commercial use under the [original license](LICENSE).
 
 ## How It Works
 
@@ -21,15 +22,15 @@ The bridge runs locally on the same Windows machine where Codex Desktop is insta
 
 - Telegram messages come into this local bridge.
 - The bridge checks that the sender matches your configured Telegram account.
-- For active desktop-owned conversations, the bridge sends prompts through Codex Desktop IPC.
-- For new chats or chats that are not currently owned by an open Codex window, the bridge uses local `codex exec` / `codex exec resume`.
+- For Desktop chats, the bridge uses Codex app tools or the legacy Desktop IPC channel.
+- The two new-chat buttons explicitly select Desktop or local CLI. Existing CLI chats use local `codex exec resume`.
 - New Codex messages are mirrored back into Telegram by reading local session files.
 
 Nothing here is a hosted SaaS. Your machine is the server.
 
 ## Features
 
-- Project browser for local workspaces on `D:\` or any configured root
+- Project browser for Codex workspaces and a configurable local root
 - Existing chat picker grouped by project
 - New chat creation from Telegram
 - Telegram-to-Codex message forwarding
@@ -44,114 +45,18 @@ Nothing here is a hosted SaaS. Your machine is the server.
 - Local persistent bot state
 - Restart-friendly launcher with logging
 
-## Requirements
+## Install on Windows
 
-- Windows
-- [Node.js](https://nodejs.org/) 20+ recommended
-- Codex Desktop installed and working locally
-- A Telegram account
-- A Telegram bot created via `@BotFather`
+Download `CodexTelegramBridge-Setup-win-x64.exe` from this fork’s GitHub Releases page. You also need a working Codex Desktop installation, a Telegram account, and your own bot from [@BotFather](https://t.me/BotFather).
 
-## Installation
+Setup already includes Node.js 24 LTS and the .NET 10 desktop runtime. For a source build, see the [Windows build instructions](installer/BUILD.md).
 
-### 1. Download the project
+Use the tray’s **Configure Telegram…** dialog or the bundled setup command. Both use local settings that survive application updates. See [installation, agent setup, and updates](INSTALL.md).
 
-Use one of these:
+Desktop routing uses the local app-tools or legacy IPC interface exposed by your Codex build. These interfaces are version-dependent. Codex must be running and signed in, and the active account must be able to open the selected project or chat. The CLI option is available from its own chat button.
 
-- clone the repository
-- download the source ZIP from GitHub
-- download the release ZIP from GitHub Releases
+See [SECURITY.md](SECURITY.md) before connecting Telegram to a workspace.
 
-### 2. Create your Telegram bot
-
-In Telegram:
-
-1. Open `@BotFather`
-2. Run `/newbot`
-3. Choose a bot name
-4. Choose a bot username ending in `bot`
-5. Copy the bot token
-
-### 3. Configure the environment
-
-Copy `.env.example` to `.env`.
-
-Fill at least these values:
-
-- `BOT_TOKEN`
-- `ALLOWED_TELEGRAM_USERNAME`
-  Example: if your Telegram handle is `@example_user`, set `ALLOWED_TELEGRAM_USERNAME=example_user`
-
-You can also lock the bot to your numeric Telegram user ID:
-
-- `ALLOWED_TELEGRAM_USER_ID`
-
-Recommended behavior:
-
-- set `ALLOWED_TELEGRAM_USERNAME`
-- optionally also set `ALLOWED_TELEGRAM_USER_ID` for stricter access control
-
-Important notes:
-
-- never commit `.env`
-- never share your bot token
-- each person should use their own bot token and their own Telegram account values
-
-### 4. Install dependencies
-
-If you downloaded the source project:
-
-```powershell
-npm install
-```
-
-### 5. Start the bot
-
-Source version:
-
-```powershell
-start-bot.cmd
-```
-
-The script will:
-
-- install dependencies if needed
-- build the project
-- start the bridge
-- restart it automatically if it crashes
-
-Release package:
-
-```powershell
-start-runtime.cmd
-```
-
-This launcher uses the prebuilt `dist/` output from the release ZIP and installs runtime dependencies if they are not present yet.
-
-### 6. Open the bot in Telegram
-
-Open your bot and send:
-
-```text
-/start
-```
-
-## Release ZIP Usage
-
-If you use the GitHub release ZIP:
-
-- extract the archive
-- copy `.env.example` to `.env`
-- fill your own values
-- run the included launcher
-
-Depending on the release package contents, you may still need Node.js installed locally.
-
-To build a fresh GitHub release ZIP from source, run:
-
-```powershell
-npm run pack:release
-```
 
 ## Bot Commands
 
@@ -163,7 +68,12 @@ npm run pack:release
 - `/where` shows the selected project/chat/thread
 - `/usage` shows local Codex usage windows
 - `/refresh` refreshes project/chat lists
-- `/panic` clears the selected project/chat and pending state
+- `/codex_status` shows Codex Desktop status
+- `/codex_start` starts Codex Desktop
+- `/codex_stop` stops Codex Desktop
+- `/interrupt` interrupts the active Codex response
+- `/unlink` detaches the selected Codex chat and clears the Telegram selection; the old `/panic` command still works as an alias
+- `/model` shows buttons from the local Codex model catalog, and `/reasoning` shows reasoning buttons. `/model <model-id>` and `/reasoning <level>` also work without the menus. The choices apply to subsequent messages from Telegram for the selected Desktop chat; use `default` to stop overriding that setting. If the model cache is unavailable, open Codex Desktop to refresh it or enter a model ID manually. The bridge does not start another App Server or modify the global Codex config. If Desktop rejects a model or effort, correct the pair or use `default`.
 - `/search <text>` searches local projects and chats
 - `/new <text>` creates a new chat in the selected project
 
@@ -180,18 +90,24 @@ npm run pack:release
 - `Status`
 - `Where`
 - `Interrupt`
-- `Panic`
+- `Unlink`
 
 ## Important Environment Variables
 
-- `BOT_TOKEN`
-  Your Telegram bot token from `@BotFather`
+- `BOT_TOKEN_FILE`
+  Absolute path to a private local text file containing the bot token. The setup command records this path in `.env`.
 
 - `ALLOWED_TELEGRAM_USERNAME`
   Your Telegram username without `@`
 
+- `ALLOWED_TELEGRAM_USERNAME_FILE`
+  Optional path to a local text file containing your Telegram username without `@`
+
 - `ALLOWED_TELEGRAM_USER_ID`
-  Optional numeric Telegram user ID for stronger access locking
+  Numeric Telegram user ID of the bot owner. The setup command requires it.
+
+- `ALLOWED_TELEGRAM_USER_ID_FILE`
+  Optional path to a local text file containing your numeric Telegram user ID
 
 - `PROJECTS_ROOT`
   Root folder that contains your local projects
@@ -228,26 +144,47 @@ npm run pack:release
 
 ## Files Created by the Bridge
 
+- `%LOCALAPPDATA%\CodexTelegramBridge\user-data\.env`
+  Local configuration with a reference to the secret file
+
 - `data/telegram-state.json`
-  Stores bot-side local state such as selected project/chat, favorites, language, and settings
+  Location relative to user-data for selections, favorites, language, and settings
 
 - `logs/bot.log`
   Runtime log file
 
 - `<project>/.tg-codex/uploads/...`
-  Saved Telegram files, images, and voice messages
+  Saved Telegram files and images
+
+## Desktop connection troubleshooting
+
+`ENOENT` for `codex-ipc` can mean the installed Desktop version only provides a `codex-app-tools-*` pipe. The bridge discovers that pipe at request time and verifies a recent Desktop context with a read-only project lookup. A cached chat can still appear in Telegram after a sign-in change. Desktop determines whether the active account can open it. Use `/status` to check Desktop app tools separately from legacy IPC.
+
+If a message fails in `NativeAppToolsClient.connect` with “Не удалось подключиться к текущей сессии Codex Desktop”, delivery never reached `send_message_to_thread`. The bridge rediscovers the channels and chat context once before showing that error. Look for `[codex desktop]` records in `logs/bridge-stdout.log` and `logs/bridge-stderr.log`. `preflight` records include the attempted stages, system or RPC error codes, and elapsed time. `delivery` records distinguish Desktop acceptance from a write failure. These records omit message bodies and raw RPC replies. Telegram polling errors such as `getUpdates HTTP 502` are logged separately.
+
+Telegram project buttons can outlive the bridge process. On a cache miss, recover their project key from the saved selection or the current project list. Acknowledge Telegram callbacks before loading sessions so slow scans do not turn into expired-query errors.
 
 ## Media Transfer Notes
 
 Telegram-to-Codex:
 
+- replying to a Telegram message forwards its text or caption, the selected quote, and its message ID as context for the new request. For voice, the bridge looks up the ID-tagged transcript in the selected Codex chat's local history first, without a separate cache. The lookup accepts regular user input and the Desktop app's delegated input. Voice messages sent before tagging, another chat's messages, or messages outside the bounded history scan fall back to in-memory recognition via Telegram's file ID. If that audio is unavailable, the bridge still forwards the new request and marks the transcript unavailable.
 - photos are saved locally and passed to Codex as image inputs when the local CLI transport is used
 - image files sent as documents are also treated as image inputs when possible
 - regular documents are saved locally and forwarded to Codex as local file paths
-- voice messages are saved locally, transcribed with local FFmpeg + whisper.cpp, and forwarded to Codex with both the transcript and local audio path
-- when an open Codex Desktop IPC chat receives an image, the bridge resumes that chat through the local Codex CLI so Codex receives the image content, not only the path
+- voice messages are transcribed in memory. The bridge retries once if recognition fails and forwards only the transcript. Both the commentary draft and the final Telegram reply start with the recognized text, using native Telegram text formatting.
+- each new Telegram input starts a fresh commentary message, even if Desktop continues the same Codex turn. Subsequent progress updates edit that message until the next input or turn boundary.
+- if Telegram input continues an already running turn, the turn's start is older than the typing indicator. Stop the indicator on its final reply, completion, or abort by matching the continued turn, including when replies are muted.
+- Desktop IPC supports `localImage` inputs. Codex app tools receive local image paths in the prompt.
 
 Voice transcription setup:
+
+- To reuse a local faster-whisper model, set `VOICE_TRANSCRIPTION_PYTHON_PATH` to a Python executable with `faster-whisper==1.2.1` installed and `VOICE_TRANSCRIPTION_MODEL_PATH` to the model directory. The model stays local. For CPU-only inference, set `VOICE_TRANSCRIPTION_USE_GPU=false`.
+- On Windows, CUDA device detection can succeed even when recognition fails with `cublas64_12.dll is not found`. With `VOICE_TRANSCRIPTION_USE_GPU=true`, set `VOICE_TRANSCRIPTION_CUDA_DLL_DIR` to a trusted local directory containing matching CUDA and cuDNN DLLs. If GPU recognition fails, the second attempt uses CPU.
+- A faster-whisper directory with `model.bin` is a CTranslate2 model. The FFmpeg filter expects a whisper.cpp GGML model file. Select the Python backend for the CTranslate2 model.
+- Set `VOICE_TRANSCRIPTION_ENABLED=true` to enable either backend.
+
+For the FFmpeg backend:
 
 - install an FFmpeg build that includes the `whisper` filter
 - download a local whisper.cpp model, for example:
@@ -292,6 +229,10 @@ Recommended safety practices:
 - use the bridge only on machines and workspaces you control
 - do not point the bot at projects containing secrets unless you accept that risk
 
+## Local testing
+
+Run `npm test` from the bridge directory. If Windows IPC tests report `connect/socket-error` inside a sandbox, rerun from a local terminal or authorize access to the test named pipes.
+
 ## Disclaimer
 
 This project is provided as-is, without warranties or guarantees of safety, availability, correctness, fitness for a particular purpose, or non-infringement.
@@ -313,10 +254,6 @@ This project is not affiliated with Telegram, GitHub, or OpenAI.
 
 ## License
 
-This repository is free for personal and other non-commercial use only.
+This is a public fork of [Username-Andrey-is-available/codex-telegram-bridge](https://github.com/Username-Andrey-is-available/codex-telegram-bridge). Upstream authorship and copyright are preserved in the source history and [LICENSE](LICENSE).
 
-Commercial use is not allowed under the default license.
-
-If you want to use this project in a commercial product, internal business workflow, paid service, client work, or any other commercial setting, contact the repository owner through the GitHub profile or repository issues to discuss a separate commercial license.
-
-See [LICENSE](LICENSE) for the full license text.
+The original Personal and Non-Commercial Use License permits redistribution for non-commercial use under its terms. Commercial use requires permission from the copyright holder or an authorized licensor.

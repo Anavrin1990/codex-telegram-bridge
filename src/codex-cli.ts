@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { resolveCodexCliPath } from "./codex-cli-path";
 
 export interface CodexCliPromptOptions {
   cwd: string;
@@ -35,7 +36,7 @@ interface ParsedJsonEvent {
 }
 
 export class CodexCliBridge {
-  constructor(private readonly codexCliPath: string) {}
+  constructor(private readonly codexCliPath: string, private readonly spawnProcess: typeof spawn = spawn) {}
 
   createSession(options: CodexCliPromptOptions): CodexCliRun {
     const args = ["exec", ...this.buildArgs(options, true), options.prompt];
@@ -107,10 +108,11 @@ export class CodexCliBridge {
 
     const completed = new Promise<CodexCliRunResult>((resolve, reject) => {
       try {
-        const child = spawn(this.codexCliPath, args, {
+        // Re-resolve when sending, so a running tray survives desktop updates.
+        const child = this.spawnProcess(resolveCodexCliPath({ configuredPath: this.codexCliPath }), args, {
           cwd,
           stdio: ["ignore", "pipe", "pipe"],
-          windowsHide: false
+          windowsHide: true
         });
         processHandle = child;
 

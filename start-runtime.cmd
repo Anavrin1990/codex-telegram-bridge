@@ -25,18 +25,9 @@ if not exist "node_modules" (
 
 if not exist "logs" mkdir "logs"
 
-:run
 echo [%date% %time%] Launching runtime bridge...>>logs\bot.log
-node dist\index.js >>logs\bot.log 2>&1
-set "EXIT_CODE=%errorlevel%"
-
-if "%EXIT_CODE%"=="0" exit /b 0
-
-echo.
-echo Bridge exited with code %EXIT_CODE%.
-echo Restarting in 3 seconds... Press Ctrl+C to stop.
-timeout /t 3 /nobreak >nul
-goto run
+node "%~dp0dist\index.js" --codex-telegram-bridge >>logs\bot.log 2>&1
+exit /b %errorlevel%
 
 :fail
 echo Runtime startup failed.

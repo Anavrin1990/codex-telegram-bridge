@@ -45,6 +45,8 @@ export interface Message {
   from?: TelegramUser;
   message_id: number;
   photo?: TelegramPhotoSize[];
+  quote?: { text: string };
+  reply_to_message?: Omit<Message, "quote" | "reply_to_message">;
   text?: string;
   voice?: TelegramVoice;
 }
@@ -67,8 +69,15 @@ export interface TelegramInlineKeyboardMarkup {
 
 export type InlineKeyboardMarkup = TelegramInlineKeyboardMarkup;
 
+export interface TelegramMessageEntity {
+  type: "bold" | "italic";
+  offset: number;
+  length: number;
+}
+
 export interface SendMessageOptions {
   reply_markup?: TelegramInlineKeyboardMarkup;
+  entities?: TelegramMessageEntity[];
 }
 
 export interface SendMediaOptions {
@@ -80,10 +89,16 @@ interface AnswerCallbackQueryOptions {
   text?: string;
 }
 
+interface BotCommand {
+  command: string;
+  description: string;
+}
+
 interface EditMessageTextOptions {
   chat_id: number;
   message_id: number;
   reply_markup?: TelegramInlineKeyboardMarkup;
+  entities?: TelegramMessageEntity[];
 }
 
 interface GetFileResult {
@@ -163,11 +178,20 @@ export default class TelegramBot {
     return true;
   }
 
+  async setMyCommands(commands: BotCommand[]): Promise<boolean> {
+    await this.callApi("setMyCommands", {
+      commands
+    });
+
+    return true;
+  }
+
   async editMessageText(text: string, options: EditMessageTextOptions): Promise<boolean> {
     await this.callApi("editMessageText", {
       chat_id: options.chat_id,
       message_id: options.message_id,
       reply_markup: options.reply_markup,
+      entities: options.entities,
       text
     });
 
@@ -186,10 +210,17 @@ export default class TelegramBot {
     return `${this.fileBaseUrl}/${file.file_path}`;
   }
 
+  async sendTyping(chatId: number, signal?: AbortSignal): Promise<void> {
+    const timeout = AbortSignal.timeout(3_500);
+    await this.callApi("sendChatAction", { chat_id: chatId, action: "typing" },
+      signal ? AbortSignal.any([signal, timeout]) : timeout);
+  }
+
   async sendMessage(chatId: number, text: string, options: SendMessageOptions = {}): Promise<Message> {
     return this.callApi<Message>("sendMessage", {
       chat_id: chatId,
       reply_markup: options.reply_markup,
+      entities: options.entities,
       text
     });
   }
@@ -312,10 +343,12 @@ export default class TelegramBot {
   }
 
   private async dispatchCallbackQuery(query: CallbackQuery): Promise<void> {
+    if (query.message?.chat.type !== "private") return;
     this.emitter.emit("callback_query", query);
   }
 
   private async dispatchMessage(message: Message): Promise<void> {
+    if (message.chat.type !== "private") return;
     this.emitter.emit("message", message);
 
     if (!message.text) {

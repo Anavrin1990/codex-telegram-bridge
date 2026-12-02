@@ -4,9 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TelegramBotStore } from "./bot-store";
 import { CodexCliBridge, CodexCliRun } from "./codex-cli";
+import { DesktopChatCreator } from "./codex-desktop-chats";
+import { getCodexDesktopStatus, startCodexDesktop, stopCodexDesktop } from "./codex-desktop";
 import { CodexUsageReader } from "./codex-usage";
 import { AppConfig } from "./config";
 import { CodexIpcClient } from "./codex-ipc";
+import { readDesktopModelOptions } from "./codex-model-catalog";
 import { CodexSessionStore, SessionFileTailer } from "./codex-sessions";
 import { notificationModeLabel, profileLabel, t, usageWindowLabel } from "./i18n";
 import { isSameOrParentPath, normalizePath } from "./path-utils";
@@ -16,10 +19,11 @@ import TelegramBot, {
   InlineKeyboardMarkup,
   Message,
   SendMessageOptions,
+  TelegramMessageEntity,
   User
 } from "./telegram-api";
-import { AssistantMessage, LanguageCode, NotificationMode, ProfileId, ThreadInfo } from "./types";
-import { LocalVoiceTranscriber, VoiceTranscriptionResult } from "./voice-transcriber";
+import { AssistantMessage, DESKTOP_MODEL_ID, DESKTOP_REASONING_LEVELS, DesktopModelOverrides, DesktopReasoningLevel, LanguageCode, NotificationMode, ProfileId, SessionTurnEnd, SessionTurnStart, ThreadInfo } from "./types";
+import { LocalVoiceTranscriber } from "./voice-transcriber";
 
 interface ActiveCliRunState {
   run: CodexCliRun;
@@ -28,7 +32,7 @@ interface ActiveCliRunState {
 
 interface SavedTelegramAttachment {
   filePath: string;
-  kind: "document" | "photo" | "voice";
+  kind: "document" | "photo";
   originalName: string;
 }
 
@@ -37,10 +41,43 @@ interface OutgoingTelegramAttachment {
   kindHint: "auto" | "document" | "photo" | "voice";
 }
 
+interface CommentaryDraftState {
+  messageId: number;
+  parts: string[];
+}
+
+interface TypingState {
+  threadId: string | null;
+  startedAt: number;
+  continuedTurn: SessionTurnStart | null;
+  stop: () => void;
+}
+
+interface VoiceReply {
+  transcript: string;
+  language: LanguageCode;
+  threadId: string | null;
+  startedAt: number;
+  parentTurnId?: string;
+}
+
+interface ReplyInput {
+  threadId: string;
+  startedAt: number;
+  continuedTurn: SessionTurnStart | null;
+  voice?: VoiceReply;
+}
+
 export class TelegramCodexBridge {
+  private readonly typingByChatId = new Map<number, TypingState>();
+  private readonly pendingVoiceReplies = new Map<number, VoiceReply[]>();
+  private readonly replyInputByChatId = new Map<number, ReplyInput>();
+  private readonly desktopChats: DesktopChatCreator;
+  private readonly creatingChats = new Set<number>();
   private readonly activeCliRunsByChatId = new Map<number, ActiveCliRunState>();
   private readonly bot: TelegramBot;
   private readonly cliBridge: CodexCliBridge;
+  private readonly commentaryDraftsByChatId = new Map<number, CommentaryDraftState>();
   private readonly config: AppConfig;
   private readonly ipcClient: CodexIpcClient;
   private readonly pathByProjectKey = new Map<string, string>();
@@ -58,6 +95,7 @@ export class TelegramCodexBridge {
     this.cliBridge = new CodexCliBridge(config.codexCliPath);
     this.ipcClient = new CodexIpcClient(config.codexIpcPipe);
     this.sessions = new CodexSessionStore(config.codexHome);
+    this.desktopChats = new DesktopChatCreator(undefined, () => this.sessions.listDesktopContextIds());
     this.store = new TelegramBotStore(config.dataDir, config.maxRecents);
     this.usageReader = new CodexUsageReader(config.codexHome);
     this.voiceTranscriber = new LocalVoiceTranscriber({
@@ -66,6 +104,8 @@ export class TelegramCodexBridge {
       ffmpegPath: config.voiceTranscriptionFfmpegPath,
       language: config.voiceTranscriptionLanguage,
       modelPath: config.voiceTranscriptionModelPath,
+      pythonPath: config.voiceTranscriptionPythonPath,
+      cudaDllDir: config.voiceTranscriptionCudaDllDir,
       timeoutMs: config.voiceTranscriptionTimeoutMs,
       useGpu: config.voiceTranscriptionUseGpu
     });
@@ -121,8 +161,34 @@ export class TelegramCodexBridge {
     this.bot.onText(/^\/where(?:@\w+)?$/i, (message) => {
       void this.handleWhereCommand(message.chat.id, message.from).catch((error) => this.handleHandlerError(message.chat.id, error));
     });
-    this.bot.onText(/^\/panic(?:@\w+)?$/i, (message) => {
-      void this.handlePanicCommand(message.chat.id, message.from).catch((error) => this.handleHandlerError(message.chat.id, error));
+    this.bot.onText(/^\/(?:unlink|panic)(?:@\w+)?$/i, (message) => {
+      void this.handleUnlinkCommand(message.chat.id, message.from).catch((error) => this.handleHandlerError(message.chat.id, error));
+    });
+    this.bot.onText(/^\/(model|reasoning)(?:@\w+)?(?:[ \t]+([^\r\n]*))?$/i, (message, match) => {
+      if (!this.isAuthorized(message.from)) return;
+      const field = match?.[1].toLowerCase() === "model" ? "model" : "thinking";
+      void this.renderDesktopModelMenu(message.chat.id, field, match?.[2]?.trim()).catch(error =>
+        this.handleHandlerError(message.chat.id, error));
+    });
+    this.bot.onText(/^\/codex[_-]?status(?:@\w+)?$/i, (message) => {
+      void this.handleCodexStatusCommand(message.chat.id, message.from).catch((error) =>
+        this.handleHandlerError(message.chat.id, error)
+      );
+    });
+    this.bot.onText(/^\/codex[_-]?start(?:@\w+)?$/i, (message) => {
+      void this.handleCodexStartCommand(message.chat.id, message.from).catch((error) =>
+        this.handleHandlerError(message.chat.id, error)
+      );
+    });
+    this.bot.onText(/^\/codex[_-]?stop(?:@\w+)?$/i, (message) => {
+      void this.handleCodexStopCommand(message.chat.id, message.from).catch((error) =>
+        this.handleHandlerError(message.chat.id, error)
+      );
+    });
+    this.bot.onText(/^\/interrupt(?:@\w+)?$/i, (message) => {
+      void this.handleInterruptCommand(message.chat.id, message.from).catch((error) =>
+        this.handleHandlerError(message.chat.id, error)
+      );
     });
     this.bot.onText(/^\/search(?:@\w+)?(?:\s+(.+))?$/i, (message, match) => {
       void this.handleSearchCommand(message.chat.id, message.from, match?.[1] ?? null).catch((error) =>
@@ -130,7 +196,7 @@ export class TelegramCodexBridge {
       );
     });
     this.bot.onText(/^\/new(?:@\w+)?(?:\s+([\s\S]+))?$/i, (message, match) => {
-      void this.handleNewCommand(message.chat.id, message.from, match?.[1] ?? null).catch((error) =>
+      void this.handleNewCommand(message.chat.id, message.from, match?.[1] ?? null, message).catch((error) =>
         this.handleHandlerError(message.chat.id, error)
       );
     });
@@ -142,9 +208,8 @@ export class TelegramCodexBridge {
 
     this.bot.on("message", (message) => {
       const username = message.from?.username || "";
-      const preview = message.text || message.caption || "";
       process.stdout.write(
-        `[telegram update] chat=${message.chat.id} from=${message.from?.id ?? "unknown"} username=${username || "<empty>"} text=${JSON.stringify(preview)}\n`
+        `[telegram update] chat=${message.chat.id} from=${message.from?.id ?? "unknown"} username=${username || "<empty>"} text=<omitted>\n`
       );
 
       if (message.text?.startsWith("/")) {
@@ -160,12 +225,13 @@ export class TelegramCodexBridge {
         return;
       }
 
-      void this.handlePlainText(message.chat.id, message.from, message.text).catch((error) =>
+      void this.handlePlainText(message.chat.id, message.from, message.text, message).catch((error) =>
         this.handleHandlerError(message.chat.id, error)
       );
     });
 
     await this.bot.deleteWebHook();
+    await this.bot.setMyCommands(buildTelegramCommands());
     await this.bot.startPolling();
     await this.restoreTailers();
   }
@@ -182,23 +248,40 @@ export class TelegramCodexBridge {
     const projectPath = selectedThread?.cwd || state.selectedProjectPath;
 
     if (!projectPath) {
-      await this.bot.sendMessage(chatId, "First choose a project. Then you can send a file, photo, or voice message and I will drop it into that workspace.");
+      await this.bot.sendMessage(chatId, "First choose a project. Then you can send a file, photo, or voice message.");
       return;
     }
 
-    const saved = await this.saveTelegramAttachment(message, projectPath);
-    const voiceTranscription = saved.kind === "voice" ? await this.voiceTranscriber.transcribe(saved.filePath) : null;
-    const prompt = buildAttachmentPrompt(saved.filePath, saved.kind, saved.originalName, message.caption || null, voiceTranscription);
-    const shouldAttachImage = saved.kind === "photo" || isSupportedInputImagePath(saved.filePath);
+    let prompt: string;
+    let imagePaths: string[] = [];
+    let voiceTranscript: string | undefined;
+    if (message.voice) {
+      const transcript = await this.transcribeTelegramVoice(chatId, message.voice.file_id, state.language);
+      if (!transcript) return;
+      voiceTranscript = transcript;
+      prompt = message.caption ? `${message.caption}\n\n${transcript}` : transcript;
+      prompt += `\n\n${this.telegramVoiceHistoryMarker(message)}${transcript.length}]`;
+    } else {
+      const saved = await this.saveTelegramAttachment(message, projectPath);
+      prompt = buildAttachmentPrompt(saved.filePath, saved.kind, saved.originalName, message.caption || null);
+      if (saved.kind === "photo" || isSupportedInputImagePath(saved.filePath)) imagePaths = [saved.filePath];
+    }
+
+    prompt = await this.withTelegramReplyContext(prompt, message, selectedThread?.sessionFilePath);
 
     if (state.pendingAction?.type === "search") {
       await this.store.setPendingAction(chatId, null);
       await this.bot.sendMessage(chatId, "Search mode was cancelled because you sent an attachment. I will forward it to Codex instead.");
     }
 
+    if (state.pendingAction?.type === "new-chat-cli") {
+      await this.store.setPendingAction(chatId, null);
+      await this.startNewCliChat(chatId, prompt, imagePaths, voiceTranscript);
+      return;
+    }
     if (state.pendingAction?.type === "new-chat" || !state.selectedThreadId) {
       await this.store.setPendingAction(chatId, null);
-      await this.startNewChat(chatId, prompt, shouldAttachImage ? [saved.filePath] : []);
+      await this.startNewChat(chatId, prompt, imagePaths, voiceTranscript);
       return;
     }
 
@@ -207,14 +290,73 @@ export class TelegramCodexBridge {
       return;
     }
 
-    await this.dispatchPromptToThread(chatId, selectedThread, prompt, shouldAttachImage ? [saved.filePath] : []);
+    await this.dispatchPromptToThread(chatId, selectedThread, prompt, imagePaths, voiceTranscript);
+  }
+
+  private async transcribeTelegramVoice(chatId: number, fileId: string, language: LanguageCode): Promise<string | null> {
+    if (!this.config.voiceTranscriptionEnabled) {
+      await this.bot.sendMessage(chatId, language === "ru" ? "Распознавание голосовых отключено." : "Voice transcription is disabled.");
+      return null;
+    }
+    const text = await this.recognizeTelegramVoice(fileId);
+    if (text?.trim()) return text.trim();
+    await this.bot.sendMessage(chatId, language === "ru"
+      ? "Не удалось распознать голосовое. Попробуйте отправить новую запись."
+      : "Could not transcribe the voice message. Try sending a new recording.");
+    return null;
+  }
+
+  private async recognizeTelegramVoice(fileId: string): Promise<string | null> {
+    const audio = await this.downloadTelegramFile(fileId);
+    try {
+      return (await this.voiceTranscriber.transcribe(audio)).text;
+    } finally {
+      audio.fill(0);
+    }
+  }
+
+  private telegramVoiceHistoryMarker(message: Pick<Message, "chat" | "message_id">): string {
+    const botId = this.config.botToken.match(/^(\d+):/)?.[1] ?? "0";
+    return `[telegram-voice:${botId}:${message.chat.id}:${message.message_id}:`;
+  }
+
+  private async withTelegramReplyContext(prompt: string, message?: Message, sessionFilePath?: string | null): Promise<string> {
+    const original = message?.reply_to_message;
+    if (!original || original.chat.id !== message?.chat.id) return prompt;
+
+    const text = original.text?.trim() || original.caption?.trim();
+    const quote = message.quote?.text.trim();
+    const kind = original.voice ? "voice" : original.photo?.length ? "photo" : original.document ? "document" : undefined;
+    let transcript: string | null = null;
+    if (original.voice) {
+      if (sessionFilePath) {
+        transcript = await this.sessions.findTelegramVoiceTranscript(sessionFilePath, this.telegramVoiceHistoryMarker(original))
+          .catch(() => null);
+      }
+      if (!transcript && original.voice.file_id && this.config.voiceTranscriptionEnabled) {
+        transcript = await this.recognizeTelegramVoice(original.voice.file_id).catch(() => null);
+      }
+    }
+    const context = {
+      messageId: original.message_id,
+      text: text ? truncateLabel(text, 4096) : undefined,
+      quote: quote && quote !== text ? truncateLabel(quote, 1024) : undefined,
+      attachment: kind,
+      voiceTranscript: transcript ? truncateLabel(transcript, 4096) : undefined,
+      voiceTranscriptStatus: original.voice && !transcript ? "unavailable" : undefined
+    };
+    // Serialize the quote as data so line breaks cannot imitate the surrounding prompt structure.
+    return `Контекст ответа в Telegram. Используй цитируемое сообщение как справку для текущего запроса.\n${JSON.stringify(context)}\n\nТекущее сообщение пользователя:\n${prompt}`;
   }
 
   private async handleCallbackQuery(query: CallbackQuery): Promise<void> {
-    if (!this.isAuthorized(query.from)) {
-      if (query.id) {
-        await this.bot.answerCallbackQuery(query.id, { text: "Access denied." });
-      }
+    const authorized = this.isAuthorized(query.from);
+    if (query.id) {
+      // Acknowledge before loading local sessions. An expired acknowledgement cannot block the menu action.
+      void this.bot.answerCallbackQuery(query.id, authorized ? undefined : { text: "Access denied." })
+        .catch(() => undefined);
+    }
+    if (!authorized) {
       return;
     }
 
@@ -240,8 +382,8 @@ export class TelegramCodexBridge {
         await this.sendStatus(chatId);
       } else if (data === "where") {
         await this.sendWhere(chatId);
-      } else if (data === "panic") {
-        await this.resetChatState(chatId, "Everything was reset for this Telegram chat.");
+      } else if (data === "unlink" || data === "panic") {
+        await this.unlinkChat(chatId);
       } else if (data === "interrupt") {
         await this.handleInterrupt(chatId);
       } else if (data === "recents") {
@@ -258,8 +400,20 @@ export class TelegramCodexBridge {
         });
       } else if (data === "newchat") {
         await this.prepareNewChat(chatId, query.message?.message_id);
+      } else if (data === "newchat-cli") {
+        await this.prepareNewChat(chatId, query.message?.message_id, "cli");
       } else if (data === "settings") {
         await this.renderSettingsMenu(chatId, query.message?.message_id);
+      } else if (data === "desktop-model") {
+        await this.renderDesktopModelMenu(chatId, "model", undefined, query.message?.message_id);
+      } else if (data === "desktop-reasoning") {
+        await this.renderDesktopModelMenu(chatId, "thinking", undefined, query.message?.message_id);
+      } else if (data.startsWith("mdl:")) {
+        const [, threadId, token] = data.split(":");
+        if (threadId && token) await this.renderDesktopModelMenu(chatId, "model", token, query.message?.message_id, threadId);
+      } else if (data.startsWith("reasoning:")) {
+        const [, threadId, value] = data.split(":");
+        if (threadId && value) await this.renderDesktopModelMenu(chatId, "thinking", value, query.message?.message_id, threadId);
       } else if (data === "language") {
         await this.renderLanguageMenu(chatId, query.message?.message_id);
       } else if (data.startsWith("language:set:")) {
@@ -302,14 +456,8 @@ export class TelegramCodexBridge {
         await this.selectThread(chatId, data.slice("thread:".length));
       }
 
-      if (query.id) {
-        await this.bot.answerCallbackQuery(query.id);
-      }
     } catch (error) {
-      if (query.id) {
-        const message = error instanceof Error ? error.message : String(error);
-        await this.bot.answerCallbackQuery(query.id, { text: message.slice(0, 180) });
-      }
+      await this.handleHandlerError(chatId, error);
     }
   }
 
@@ -332,6 +480,9 @@ export class TelegramCodexBridge {
     const activeCliRun = this.activeCliRunsByChatId.get(chatId);
     if (activeCliRun) {
       activeCliRun.run.interrupt();
+      this.pendingVoiceReplies.delete(chatId);
+      this.replyInputByChatId.delete(chatId);
+      this.typingByChatId.get(chatId)?.stop();
       await this.bot.sendMessage(chatId, "Active local Codex CLI run was interrupted.");
       return;
     }
@@ -343,7 +494,49 @@ export class TelegramCodexBridge {
     }
 
     await this.ipcClient.interruptTurn(state.selectedThreadId);
+    this.pendingVoiceReplies.delete(chatId);
+    this.replyInputByChatId.delete(chatId);
+    this.typingByChatId.get(chatId)?.stop();
     await this.bot.sendMessage(chatId, "Interrupt signal sent to the selected Codex chat.");
+  }
+
+  private async handleInterruptCommand(chatId: number, from?: User): Promise<void> {
+    if (!this.isAuthorized(from)) {
+      this.logUnauthorized(from);
+      return;
+    }
+
+    await this.handleInterrupt(chatId);
+  }
+
+  private async handleCodexStartCommand(chatId: number, from?: User): Promise<void> {
+    if (!this.isAuthorized(from)) {
+      this.logUnauthorized(from);
+      return;
+    }
+
+    const status = await startCodexDesktop();
+    await this.bot.sendMessage(chatId, formatCodexDesktopStatus("Codex start requested.", status));
+  }
+
+  private async handleCodexStatusCommand(chatId: number, from?: User): Promise<void> {
+    if (!this.isAuthorized(from)) {
+      this.logUnauthorized(from);
+      return;
+    }
+
+    const status = await getCodexDesktopStatus();
+    await this.bot.sendMessage(chatId, formatCodexDesktopStatus("Codex status.", status));
+  }
+
+  private async handleCodexStopCommand(chatId: number, from?: User): Promise<void> {
+    if (!this.isAuthorized(from)) {
+      this.logUnauthorized(from);
+      return;
+    }
+
+    const status = await stopCodexDesktop();
+    await this.bot.sendMessage(chatId, formatCodexDesktopStatus("Codex stop requested.", status));
   }
 
   private async handleLastCommand(chatId: number, from?: User): Promise<void> {
@@ -355,21 +548,25 @@ export class TelegramCodexBridge {
     await this.sendLastReply(chatId);
   }
 
-  private async handleNewCommand(chatId: number, from: User | undefined, prompt: string | null): Promise<void> {
+  private async handleNewCommand(chatId: number, from: User | undefined, prompt: string | null, message?: Message): Promise<void> {
     if (!this.isAuthorized(from)) {
       this.logUnauthorized(from);
       return;
     }
 
     if (prompt && prompt.trim()) {
-      await this.startNewChat(chatId, prompt.trim(), []);
+      const selectedThreadId = message?.reply_to_message?.voice
+        ? (await this.store.getChatState(chatId)).selectedThreadId
+        : null;
+      const selectedThread = selectedThreadId ? await this.sessions.getThread(selectedThreadId) : null;
+      await this.startNewChat(chatId, await this.withTelegramReplyContext(prompt.trim(), message, selectedThread?.sessionFilePath), []);
       return;
     }
 
     await this.prepareNewChat(chatId);
   }
 
-  private async handlePlainText(chatId: number, from: User | undefined, text: string): Promise<void> {
+  private async handlePlainText(chatId: number, from: User | undefined, text: string, message?: Message): Promise<void> {
     if (!this.isAuthorized(from)) {
       this.logUnauthorized(from);
       return;
@@ -387,15 +584,22 @@ export class TelegramCodexBridge {
       return;
     }
 
+    const thread = state.selectedThreadId ? await this.sessions.getThread(state.selectedThreadId) : null;
+    const prompt = await this.withTelegramReplyContext(trimmed, message, thread?.sessionFilePath);
+    if (state.pendingAction?.type === "new-chat-cli") {
+      await this.store.setPendingAction(chatId, null);
+      await this.startNewCliChat(chatId, prompt, []);
+      return;
+    }
     if (state.pendingAction?.type === "new-chat") {
       await this.store.setPendingAction(chatId, null);
-      await this.startNewChat(chatId, trimmed, []);
+      await this.startNewChat(chatId, prompt, []);
       return;
     }
 
     if (!state.selectedThreadId) {
       if (state.selectedProjectPath) {
-        await this.startNewChat(chatId, trimmed, []);
+        await this.startNewChat(chatId, prompt, []);
         return;
       }
 
@@ -403,22 +607,21 @@ export class TelegramCodexBridge {
       return;
     }
 
-    const thread = await this.sessions.getThread(state.selectedThreadId);
     if (!thread) {
       await this.bot.sendMessage(chatId, "The selected Codex chat was not found. Refresh and select it again.");
       return;
     }
 
-    await this.dispatchPromptToThread(chatId, thread, trimmed, []);
+    await this.dispatchPromptToThread(chatId, thread, prompt, []);
   }
 
-  private async handlePanicCommand(chatId: number, from?: User): Promise<void> {
+  private async handleUnlinkCommand(chatId: number, from?: User): Promise<void> {
     if (!this.isAuthorized(from)) {
       this.logUnauthorized(from);
       return;
     }
 
-    await this.resetChatState(chatId, "Everything was reset for this Telegram chat.");
+    await this.unlinkChat(chatId);
   }
 
   private async handleProjectsCommand(chatId: number, from?: User): Promise<void> {
@@ -499,7 +702,7 @@ export class TelegramCodexBridge {
     await this.sendWhere(chatId);
   }
 
-  private async prepareNewChat(chatId: number, messageId?: number): Promise<void> {
+  private async prepareNewChat(chatId: number, messageId?: number, transport: "desktop" | "cli" = "desktop"): Promise<void> {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     if (!state.selectedProjectPath) {
@@ -507,8 +710,11 @@ export class TelegramCodexBridge {
       return;
     }
 
-    await this.store.setPendingAction(chatId, "new-chat");
-    await this.sendOrEditMessage(chatId, `Send the first message for a new Codex chat in:\n${state.selectedProjectPath}`, {
+    await this.store.setPendingAction(chatId, transport === "cli" ? "new-chat-cli" : "new-chat");
+    const label = transport === "cli" ? "Codex CLI" : "Codex Desktop";
+    await this.sendOrEditMessage(chatId, lang === "ru"
+      ? `Отправьте первое сообщение для нового чата ${label} в:\n${state.selectedProjectPath}`
+      : `Send the first message for a new ${label} chat in:\n${state.selectedProjectPath}`, {
       messageId,
       reply_markup: {
         inline_keyboard: [[{ callback_data: "menu", text: t(lang, "back") }]]
@@ -516,7 +722,7 @@ export class TelegramCodexBridge {
     });
   }
 
-  private async dispatchPromptToThread(chatId: number, thread: ThreadInfo, prompt: string, imagePaths: string[]): Promise<void> {
+  private async dispatchPromptToThread(chatId: number, thread: ThreadInfo, prompt: string, imagePaths: string[], voiceTranscript?: string): Promise<void> {
     if (this.activeCliRunsByChatId.has(chatId)) {
       await this.bot.sendMessage(chatId, "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt.");
       return;
@@ -529,36 +735,72 @@ export class TelegramCodexBridge {
       return;
     }
 
-    if (thread.transportKind === "ipc" && imagePaths.length > 0) {
-      await this.bot.sendMessage(
-        chatId,
-        "Images are forwarded through the local Codex CLI so Codex receives the actual image, not just a file path."
-      );
-      await this.startCliResume(chatId, thread, prompt, imagePaths);
-      return;
-    }
-
     if (thread.transportKind === "ipc") {
-      const response = await this.ipcClient.sendUserMessage(thread.id, cwd, prompt);
-      if (response.resultType === "success") {
-        await this.bot.sendMessage(chatId, `Sent to Codex Desktop: ${thread.title}`);
-        return;
+      const typing = this.startTyping(chatId, thread.id);
+      const voice = voiceTranscript ? this.rememberVoiceReply(chatId, thread.id, state.language, voiceTranscript) : undefined;
+      // Desktop can accept a prompt into a turn that is already running.
+      // Telegram needs a new progress message even if no task_started event follows.
+      const input: ReplyInput = {
+        threadId: thread.id, startedAt: typing.startedAt, continuedTurn: typing.continuedTurn,
+        voice
+      };
+      this.replyInputByChatId.set(chatId, input);
+      this.commentaryDraftsByChatId.delete(chatId);
+      let accepted = false;
+      try {
+        accepted = await this.dispatchDesktopPrompt(chatId, thread.id, cwd, prompt, imagePaths, state.language, voice, state.desktopOverrides?.[thread.id]);
+      } finally {
+        if (!accepted) {
+          typing.stop();
+          this.forgetVoiceReply(chatId, voice);
+          if (this.replyInputByChatId.get(chatId) === input) this.replyInputByChatId.delete(chatId);
+        }
       }
-
-      if (response.error?.includes("no-client-found")) {
-        await this.bot.sendMessage(
-          chatId,
-          "This desktop chat is not currently owned by an open Codex window. I will continue it through the local Codex CLI instead."
-        );
-        await this.startCliResume(chatId, thread, prompt, imagePaths);
-        return;
-      }
-
-      await this.bot.sendMessage(chatId, `Codex IPC error: ${response.error ?? "unknown error"}`);
       return;
     }
 
-    await this.startCliResume(chatId, thread, prompt, imagePaths);
+    await this.startCliResume(chatId, thread, prompt, imagePaths, voiceTranscript);
+  }
+
+  private async dispatchDesktopPrompt(chatId: number, threadId: string, cwd: string, prompt: string, images: string[], language: LanguageCode, voice?: VoiceReply, overrides?: DesktopModelOverrides): Promise<boolean> {
+    if (overrides?.model || overrides?.thinking) {
+      // App Tools can override settings in the same Desktop thread. Legacy IPC only inherits its settings.
+      const turnId = voice ? voice.parentTurnId = `mcp-turn-telegram-${crypto.randomUUID()}` : undefined;
+      await this.desktopChats.sendMessage(threadId, prompt, images, turnId, overrides);
+      return true;
+    }
+    const sendViaAppTools = () => voice
+      ? this.desktopChats.sendMessage(threadId, prompt, images, voice.parentTurnId = `mcp-turn-telegram-${crypto.randomUUID()}`)
+      : this.desktopChats.sendMessage(threadId, prompt, images);
+    const response = await this.ipcClient.sendUserMessage(threadId, cwd, prompt, images).catch(error => {
+      // These errors originate while opening the legacy pipe, before a prompt is written.
+      if (error?.code === "ENOENT" || error?.code === "ECONNREFUSED") return null;
+      throw error;
+    });
+    if (!response) {
+      await sendViaAppTools();
+      return true;
+    }
+    if (response.resultType === "success") {
+      return true;
+    }
+
+    if (response.error?.includes("no-client-found")) {
+      // A protocol mismatch can look like a missing window. Never start another
+      // writer if the desktop still owns this thread.
+      const owner = await this.ipcClient.discoverThreadOwner(threadId);
+      if (owner) {
+        await this.bot.sendMessage(chatId, language === "ru"
+          ? "Окно Codex найдено, но не приняло запрос IPC. CLI не запущен, чтобы не создавать конфликт с открытым чатом."
+          : "The Codex window owns this chat but did not accept the IPC request. CLI was not started to avoid a conflicting writer.");
+        return false;
+      }
+      await sendViaAppTools();
+      return true;
+    }
+
+    await this.bot.sendMessage(chatId, `Codex IPC error: ${response.error ?? "unknown error"}`);
+    return false;
   }
 
   private async performSearch(chatId: number, query: string): Promise<void> {
@@ -695,17 +937,26 @@ export class TelegramCodexBridge {
       "",
       "Send plain text after selecting a chat.",
       "If only a project is selected, the next plain text message will create a new chat there.",
-      "Photos, files, and voice messages are saved into the selected project and then forwarded to Codex.",
+      "Photos and files are saved into the selected project. Voice messages are forwarded as text.",
       "When Codex replies with a local file path or markdown file link inside the selected project, I upload it back to Telegram."
     ]
       .filter(Boolean)
       .join("\n");
 
+    const chatActions: InlineKeyboardButton[] = [{ callback_data: "unlink", text: t(lang, "unlink") }];
+    if (state.selectedThreadId || this.activeCliRunsByChatId.has(chatId)) {
+      chatActions.push({ callback_data: "interrupt", text: t(lang, "interrupt") });
+    }
+
     const keyboard: InlineKeyboardButton[][] = [
+      chatActions,
       [
         { callback_data: "projects:0", text: t(lang, "projects") },
-        { callback_data: state.selectedProjectPath ? `threads:${this.getProjectKey(state.selectedProjectPath)}:0` : "projects:0", text: t(lang, "chats") },
-        { callback_data: "newchat", text: t(lang, "new.chat") }
+        { callback_data: state.selectedProjectPath ? `threads:${this.getProjectKey(state.selectedProjectPath)}:0` : "projects:0", text: t(lang, "chats") }
+      ],
+      [
+        { callback_data: "newchat", text: t(lang, "new.chat") },
+        { callback_data: "newchat-cli", text: t(lang, "new.chat.cli") }
       ],
       [
         { callback_data: "recents", text: t(lang, "recents") },
@@ -737,15 +988,6 @@ export class TelegramCodexBridge {
       ]);
     }
 
-    if (state.selectedThreadId || this.activeCliRunsByChatId.has(chatId)) {
-      keyboard.push([
-        { callback_data: "interrupt", text: t(lang, "interrupt") },
-        { callback_data: "panic", text: t(lang, "panic") }
-      ]);
-    } else {
-      keyboard.push([{ callback_data: "panic", text: t(lang, "panic") }]);
-    }
-
     await this.sendOrEditMessage(chatId, lines, {
       messageId,
       reply_markup: {
@@ -771,10 +1013,91 @@ export class TelegramCodexBridge {
         inline_keyboard: [
           [{ callback_data: "language", text: t(lang, "language") }],
           [{ callback_data: "notify", text: t(lang, "notify") }],
+          [
+            { callback_data: "desktop-model", text: t(lang, "desktop.model.name") },
+            { callback_data: "desktop-reasoning", text: t(lang, "desktop.reasoning") }
+          ],
           [{ callback_data: "profile", text: t(lang, "profile") }],
           [{ callback_data: "menu", text: t(lang, "back") }]
         ]
       }
+    });
+  }
+
+  private async renderDesktopModelMenu(
+    chatId: number, field: keyof DesktopModelOverrides, value?: string, messageId?: number, expectedThreadId?: string
+  ): Promise<void> {
+    const state = await this.store.getChatState(chatId);
+    const lang = state.language;
+    const threadId = state.selectedThreadId;
+    const notice = (key: string) => this.bot.sendMessage(chatId, t(lang, key));
+    if (expectedThreadId && expectedThreadId !== threadId) {
+      await notice("desktop.model.stale");
+      return;
+    }
+    const thread = threadId ? await this.sessions.getThread(threadId) : null;
+    if (!threadId || thread?.transportKind !== "ipc") {
+      await notice("desktop.model.select");
+      return;
+    }
+
+    let overrides = state.desktopOverrides?.[threadId];
+    const isModelMenu = field === "model";
+    const models = isModelMenu ? await readDesktopModelOptions(this.config.codexHome) : [];
+    if (value) {
+      if (isModelMenu && expectedThreadId && value !== "default") {
+        const matches = models.filter(model => model.token === value);
+        if (matches.length !== 1) {
+          await notice("desktop.model.changed_catalog");
+          return;
+        }
+        value = matches[0].id;
+      }
+      const normalized = value.toLowerCase();
+      const isDefault = normalized === "default";
+      const thinking = DESKTOP_REASONING_LEVELS.find(level => level === normalized);
+      if (!isDefault && (field === "model" ? !DESKTOP_MODEL_ID.test(value) : !thinking)) {
+        await notice(field === "model" ? "desktop.model.invalid" : "desktop.reasoning.invalid");
+        return;
+      }
+      const patch: DesktopModelOverrides = field === "model"
+        ? { model: isDefault ? undefined : value }
+        : { thinking: isDefault ? undefined : thinking };
+      const updated = await this.store.setDesktopOverrides(chatId, threadId, patch);
+      if (updated.selectedThreadId !== threadId) {
+        await notice("desktop.model.stale");
+        return;
+      }
+      overrides = updated.desktopOverrides[threadId];
+    }
+    const label = (level: DesktopReasoningLevel | "default") =>
+      `${(overrides?.thinking ?? "default") === level ? "✓ " : ""}${level}`;
+    const effortButton = (level: DesktopReasoningLevel | "default"): InlineKeyboardButton => ({
+      text: label(level), callback_data: `reasoning:${threadId}:${level}`
+    });
+    const choices: InlineKeyboardButton[][] = isModelMenu ? [
+      ...models.map(model => [
+        { text: truncateLabel(`${model.id === overrides?.model ? "✓ " : ""}${model.label}`, 64), callback_data: `mdl:${threadId}:${model.token}` }
+      ]),
+      [{ text: `${overrides?.model ? "" : "✓ "}${t(lang, "desktop.model.inherit")}`, callback_data: `mdl:${threadId}:default` }]
+    ] : [
+      [effortButton("low"), effortButton("medium"), effortButton("high")],
+      [effortButton("xhigh"), effortButton("max"), effortButton("default")]
+    ];
+    await this.sendOrEditMessage(chatId, [
+      `${t(lang, isModelMenu ? "desktop.model.choose" : "desktop.reasoning.choose")}: ${thread.title}`,
+      `${t(lang, "desktop.model.name")}: ${overrides?.model ?? t(lang, "desktop.model.inherit")}`,
+      `${t(lang, "desktop.reasoning")}: ${overrides?.thinking ?? t(lang, "desktop.model.inherit")}`,
+      "",
+      t(lang, isModelMenu ? "desktop.model.help" : "desktop.reasoning.help"),
+      ...(isModelMenu && !models.length ? [t(lang, "desktop.model.no_catalog")] : [])
+    ].join("\n"), {
+      messageId,
+      reply_markup: { inline_keyboard: [
+        ...choices,
+        [{ callback_data: isModelMenu ? "desktop-reasoning" : "desktop-model", text: t(lang, isModelMenu ? "desktop.reasoning" : "desktop.model.name") }],
+        [{ callback_data: "settings", text: t(lang, "back") }]
+      ] }
     });
   }
 
@@ -916,7 +1239,7 @@ export class TelegramCodexBridge {
   }
 
   private async renderThreads(chatId: number, projectKey: string, page: number, messageId?: number): Promise<void> {
-    const projectPath = this.pathByProjectKey.get(projectKey) ?? null;
+    const projectPath = await this.resolveProjectPath(chatId, projectKey);
     if (!projectPath) {
       await this.bot.sendMessage(chatId, "Project was not found. Refresh the list and try again.");
       return;
@@ -939,7 +1262,10 @@ export class TelegramCodexBridge {
     ]);
 
     if (threads.length === 0) {
-      rows.push([{ callback_data: "newchat", text: t(lang, "new.chat") }]);
+      rows.push([
+        { callback_data: "newchat", text: t(lang, "new.chat") },
+        { callback_data: "newchat-cli", text: t(lang, "new.chat.cli") }
+      ]);
       rows.push([
         { callback_data: `project:${projectKey}`, text: t(lang, "project") },
         { callback_data: "menu", text: t(lang, "back") }
@@ -960,6 +1286,7 @@ export class TelegramCodexBridge {
     rows.push(buildThreadsPagerRow(projectKey, currentPage, totalPages, lang));
     rows.push([
       { callback_data: "newchat", text: t(lang, "new.chat") },
+      { callback_data: "newchat-cli", text: t(lang, "new.chat.cli") },
       { callback_data: "menu", text: t(lang, "back") }
     ]);
 
@@ -975,7 +1302,10 @@ export class TelegramCodexBridge {
     );
   }
 
-  private async resetChatState(chatId: number, notice: string): Promise<void> {
+  private async unlinkChat(chatId: number): Promise<void> {
+    this.pendingVoiceReplies.delete(chatId);
+    this.replyInputByChatId.delete(chatId);
+    this.typingByChatId.get(chatId)?.stop();
     const activeCliRun = this.activeCliRunsByChatId.get(chatId);
     if (activeCliRun) {
       activeCliRun.run.interrupt();
@@ -983,13 +1313,16 @@ export class TelegramCodexBridge {
     }
 
     await this.stopTailer(chatId);
-    await this.store.clearSelection(chatId);
-    await this.renderMainMenu(chatId, undefined, notice);
+    const state = await this.store.clearSelection(chatId);
+    await this.renderMainMenu(chatId, undefined, t(state.language, "unlink.done"));
   }
 
   private async restoreTailers(): Promise<void> {
+    // Legacy username-only setups must authenticate a fresh private /start before receiving notifications.
+    if (this.config.allowedTelegramUserId === null) return;
     const chatIds = await this.store.listChatIds();
     for (const chatId of chatIds) {
+      if (chatId !== this.config.allowedTelegramUserId) continue;
       const state = await this.store.getChatState(chatId);
       if (!state.selectedThreadId) {
         continue;
@@ -1005,8 +1338,19 @@ export class TelegramCodexBridge {
   }
 
   private async saveTelegramAttachment(message: Message, projectPath: string): Promise<SavedTelegramAttachment> {
-    const uploadsDirectory = path.join(projectPath, this.config.uploadsRelativeDir);
-    await fs.mkdir(uploadsDirectory, { recursive: true });
+    const configured = this.config.uploadsRelativeDir;
+    const parts = configured.split(/[\\/]/).filter(Boolean);
+    if (path.isAbsolute(configured) || parts.some(part => part === ".." || part.includes(":"))) {
+      throw new Error("The upload folder must be inside the project.");
+    }
+    const projectRoot = await fs.realpath(projectPath);
+    let uploadsDirectory = projectRoot;
+    for (const part of parts) {
+      const next = path.join(uploadsDirectory, part);
+      await fs.mkdir(next).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+      uploadsDirectory = await fs.realpath(next);
+      if (!isSameOrParentPath(projectRoot, uploadsDirectory)) throw new Error("The upload folder points outside the project.");
+    }
 
     let fileId: string;
     let fileName: string;
@@ -1021,23 +1365,13 @@ export class TelegramCodexBridge {
       fileId = photo.file_id;
       fileName = `photo-${Date.now()}.jpg`;
       kind = "photo";
-    } else if (message.voice) {
-      fileId = message.voice.file_id;
-      fileName = `voice-${Date.now()}${extensionForVoiceMimeType(message.voice.mime_type)}`;
-      kind = "voice";
     } else {
       throw new Error("Unsupported attachment type.");
     }
 
-    const link = await this.bot.getFileLink(fileId);
-    const response = await fetch(link);
-    if (!response.ok) {
-      throw new Error(`Failed to download Telegram file: HTTP ${response.status}`);
-    }
-
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const buffer = await this.downloadTelegramFile(fileId);
     const targetPath = path.join(uploadsDirectory, `${timestampForFileName()}-${fileName}`);
-    await fs.writeFile(targetPath, buffer);
+    await fs.writeFile(targetPath, buffer, { flag: "wx" });
 
     return {
       filePath: targetPath,
@@ -1046,13 +1380,23 @@ export class TelegramCodexBridge {
     };
   }
 
+  private async downloadTelegramFile(fileId: string): Promise<Buffer> {
+    const link = await this.bot.getFileLink(fileId);
+    const response = await fetch(link);
+    if (!response.ok) throw new Error(`Failed to download Telegram file: HTTP ${response.status}`);
+    return Buffer.from(await response.arrayBuffer());
+  }
+
   private async selectProject(chatId: number, projectKey: string, messageId?: number): Promise<void> {
-    const projectPath = this.pathByProjectKey.get(projectKey) ?? null;
+    const projectPath = await this.resolveProjectPath(chatId, projectKey);
     if (!projectPath) {
       await this.bot.sendMessage(chatId, "Project was not found. Refresh the list and try again.");
       return;
     }
 
+    this.typingByChatId.get(chatId)?.stop();
+    this.pendingVoiceReplies.delete(chatId);
+    this.replyInputByChatId.delete(chatId);
     await this.store.setSelectedProject(chatId, projectPath);
     await this.stopTailer(chatId);
     await this.renderThreads(chatId, projectKey, 0, messageId);
@@ -1065,18 +1409,26 @@ export class TelegramCodexBridge {
       return;
     }
 
+    const typing = this.typingByChatId.get(chatId);
+    if (typing && typing.threadId !== thread.id) typing.stop();
+    const pending = this.pendingVoiceReplies.get(chatId);
+    if (pending) this.setVoiceReplies(chatId, pending.filter(reply => reply.threadId === thread.id));
+    if (this.replyInputByChatId.get(chatId)?.threadId !== thread.id) this.replyInputByChatId.delete(chatId);
     const state = await this.store.setSelectedThread(chatId, thread.id, thread.cwd);
     const lang = state.language;
     await this.stopTailer(chatId);
     await this.startTailer(chatId, thread);
 
-    const latestMessage = thread.lastAssistantMessage?.text || "No assistant messages yet in this chat.";
+    const latest = thread.lastAssistantMessage;
+    const voice = latest && latest.phase !== "commentary"
+      ? this.takeVoiceReply(chatId, thread.id, Date.parse(latest.timestamp), latest.turn) : undefined;
+    const latestMessage = voice ? null : latest?.text || "No assistant messages yet in this chat.";
     const selectionText = [
       t(lang, "chat.selected", { title: thread.title }),
       thread.cwd ? `${t(lang, "project")}: ${thread.cwd}` : null,
       `${t(lang, "transport")}: ${describeTransport(thread, lang)}`,
       "",
-      t(lang, "chat.latest"),
+      latestMessage ? t(lang, "chat.latest") : null,
       "",
       latestMessage
     ]
@@ -1084,6 +1436,9 @@ export class TelegramCodexBridge {
       .join("\n");
 
     await this.sendLongMessage(chatId, selectionText);
+    if (voice && latest && shouldMirrorMessage(state.notificationMode, latest)) {
+      await this.sendAssistantMessage(chatId, latest.text, thread.cwd, voice);
+    }
     await this.renderMainMenu(chatId);
   }
 
@@ -1111,6 +1466,9 @@ export class TelegramCodexBridge {
       .connect()
       .then(() => true)
       .catch(() => false);
+    const appToolsReady = await this.desktopChats.checkConnection(state.selectedThreadId)
+      .then(() => true)
+      .catch(() => false);
 
     const lines = [
       `Projects root: ${this.config.projectsRoot}`,
@@ -1118,6 +1476,7 @@ export class TelegramCodexBridge {
       `Codex CLI: ${this.config.codexCliPath}`,
       `IPC pipe: ${this.config.codexIpcPipe}`,
       `IPC ready: ${ipcReady ? "yes" : "no"}`,
+      `Desktop app tools ready: ${appToolsReady ? "yes" : "no"}`,
       `Voice transcription: ${this.config.voiceTranscriptionEnabled ? "enabled" : "disabled"}`,
       `Voice transcription GPU: ${this.config.voiceTranscriptionUseGpu ? "yes" : "no"}`,
       `Voice model: ${this.config.voiceTranscriptionModelPath}`,
@@ -1184,12 +1543,50 @@ export class TelegramCodexBridge {
     await this.bot.sendMessage(chatId, lines);
   }
 
-  private async sendAssistantMessage(chatId: number, text: string, projectPath: string | null): Promise<void> {
-    await this.sendLongMessage(chatId, text);
+  private async sendAssistantMessage(chatId: number, text: string, projectPath: string | null, voice?: VoiceReply): Promise<void> {
+    const quote = voice ? formatVoiceQuote(voice) : undefined;
+    await this.sendLongMessage(chatId, (quote?.text ?? "") + text, quote?.entities);
 
     const attachments = await this.resolveOutgoingAttachments(text, projectPath);
     for (const attachment of attachments) {
       await this.sendOutgoingAttachment(chatId, attachment);
+    }
+  }
+
+  private async mirrorAssistantMessage(chatId: number, message: AssistantMessage, projectPath: string | null, voice?: VoiceReply): Promise<void> {
+    if (message.phase !== "commentary") {
+      this.commentaryDraftsByChatId.delete(chatId);
+      await this.sendAssistantMessage(chatId, message.text, projectPath, voice);
+      return;
+    }
+
+    const input = this.replyInputByChatId.get(chatId);
+    const draft = this.commentaryDraftsByChatId.get(chatId);
+    const quote = voice ? formatVoiceQuote(voice, 2800) : undefined;
+    const prefix = quote?.text ?? "";
+    const nextParts = appendCommentaryParts(draft?.parts ?? [], message.text, 3500 - prefix.length);
+    const nextText = prefix + nextParts.join("\n\n");
+
+    if (draft) {
+      try {
+        await this.bot.editMessageText(nextText, {
+          chat_id: chatId,
+          message_id: draft.messageId,
+          entities: quote?.entities
+        });
+        if (this.replyInputByChatId.get(chatId) === input) {
+          this.commentaryDraftsByChatId.set(chatId, { messageId: draft.messageId, parts: nextParts });
+        }
+        return;
+      } catch {
+        // Fall back to a fresh message if Telegram rejected the edit.
+      }
+    }
+
+    if (this.replyInputByChatId.get(chatId) !== input) return;
+    const sent = await this.bot.sendMessage(chatId, nextText, { entities: quote?.entities });
+    if (this.replyInputByChatId.get(chatId) === input) {
+      this.commentaryDraftsByChatId.set(chatId, { messageId: sent.message_id, parts: nextParts });
     }
   }
 
@@ -1200,6 +1597,8 @@ export class TelegramCodexBridge {
 
     const result: OutgoingTelegramAttachment[] = [];
     const seen = new Set<string>();
+    const projectRoot = await fs.realpath(projectPath).catch(() => null);
+    if (!projectRoot) return [];
 
     for (const candidate of extractOutgoingFileCandidates(text)) {
       const filePath = normalizeLocalFileCandidate(candidate.filePath);
@@ -1207,20 +1606,19 @@ export class TelegramCodexBridge {
         continue;
       }
 
-      let stat;
+      let resolved: string;
       try {
-        stat = await fs.stat(filePath);
+        resolved = await fs.realpath(filePath);
+        if (!isSameOrParentPath(projectRoot, resolved) || seen.has(normalizePath(resolved)) || !(await fs.stat(resolved)).isFile()) {
+          continue;
+        }
       } catch {
         continue;
       }
 
-      if (!stat.isFile()) {
-        continue;
-      }
-
-      seen.add(normalizePath(filePath));
+      seen.add(normalizePath(resolved));
       result.push({
-        filePath,
+        filePath: resolved,
         kindHint: candidate.kindHint
       });
     }
@@ -1259,9 +1657,22 @@ export class TelegramCodexBridge {
     }
   }
 
-  private async sendLongMessage(chatId: number, text: string): Promise<void> {
+  private async sendLongMessage(chatId: number, text: string, entities?: TelegramMessageEntity[]): Promise<void> {
+    let cursor = 0;
     for (const part of splitText(text)) {
-      await this.bot.sendMessage(chatId, part);
+      if (!part) continue;
+      if (!entities?.length) {
+        await this.bot.sendMessage(chatId, part);
+        continue;
+      }
+      const start = text.indexOf(part, cursor);
+      cursor = start + part.length;
+      const partEntities = entities.flatMap(entity => {
+        const from = Math.max(entity.offset, start);
+        const to = Math.min(entity.offset + entity.length, cursor);
+        return from < to ? [{ ...entity, offset: from - start, length: to - from }] : [];
+      });
+      await this.bot.sendMessage(chatId, part, partEntities.length ? { entities: partEntities } : undefined);
     }
   }
 
@@ -1278,6 +1689,7 @@ export class TelegramCodexBridge {
         await this.bot.editMessageText(text, {
           chat_id: chatId,
           message_id: options.messageId,
+          entities: options.entities,
           reply_markup: options.reply_markup
         });
         return;
@@ -1289,7 +1701,7 @@ export class TelegramCodexBridge {
     await this.bot.sendMessage(chatId, text, options);
   }
 
-  private async startCliResume(chatId: number, thread: ThreadInfo, prompt: string, imagePaths: string[]): Promise<void> {
+  private async startCliResume(chatId: number, thread: ThreadInfo, prompt: string, imagePaths: string[], voiceTranscript?: string): Promise<void> {
     if (this.activeCliRunsByChatId.has(chatId)) {
       await this.bot.sendMessage(chatId, "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt.");
       return;
@@ -1309,65 +1721,100 @@ export class TelegramCodexBridge {
       prompt,
       sessionId: thread.id
     });
+    const voice = voiceTranscript ? this.rememberVoiceReply(chatId, thread.id, state.language, voiceTranscript) : undefined;
 
     this.activeCliRunsByChatId.set(chatId, {
       run,
       threadId: thread.id
     });
+    const typing = this.startTyping(chatId, thread.id);
+    void run.completed.then(typing.stop, typing.stop);
 
+    void this.watchCliRun(chatId, thread.id, run, voice);
     await this.startTailer(chatId, thread);
-    void this.watchCliRun(chatId, thread.id, run);
-    await this.bot.sendMessage(chatId, `Sent through local Codex CLI: ${thread.title}`);
   }
 
-  private async startNewChat(chatId: number, prompt: string, imagePaths: string[]): Promise<void> {
+  private async startNewChat(chatId: number, prompt: string, imagePaths: string[], voiceTranscript?: string): Promise<void> {
+    if (this.creatingChats.has(chatId)) {
+      await this.bot.sendMessage(chatId, "Чат уже создаётся в Codex Desktop. Дождитесь завершения.");
+      return;
+    }
     if (this.activeCliRunsByChatId.has(chatId)) {
       await this.bot.sendMessage(chatId, "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt.");
       return;
     }
 
-    const state = await this.store.getChatState(chatId);
-    if (!state.selectedProjectPath) {
-      await this.bot.sendMessage(chatId, "Choose a project first. Then I can create a new chat there.");
-      return;
-    }
-
-    const run = this.cliBridge.createSession({
-      cwd: state.selectedProjectPath,
-      images: imagePaths,
-      profileId: state.profileId,
-      prompt
-    });
-
-    this.activeCliRunsByChatId.set(chatId, {
-      run,
-      threadId: null
-    });
-
-    await this.bot.sendMessage(chatId, `Creating a new Codex chat in ${state.selectedProjectPath}...`);
-
+    this.creatingChats.add(chatId);
+    let typing: TypingState | undefined;
+    let voice: VoiceReply | undefined;
     try {
-      const threadId = await run.threadStarted;
-      if (!threadId) {
-        throw new Error("Codex CLI did not report a thread id for the new chat.");
+      const state = await this.store.getChatState(chatId);
+      if (!state.selectedProjectPath) {
+        await this.bot.sendMessage(chatId, "Choose a project first. Then I can create a new chat there.");
+        return;
       }
-
-      const activeRun = this.activeCliRunsByChatId.get(chatId);
-      if (activeRun) {
-        activeRun.threadId = threadId;
-      }
-
+      typing = this.startTyping(chatId, null);
+      voice = voiceTranscript ? this.rememberVoiceReply(chatId, null, state.language, voiceTranscript) : undefined;
+      if (voice) voice.parentTurnId = `mcp-turn-telegram-${crypto.randomUUID()}`;
+      const threadId = await this.desktopChats.createChat({
+        cwd: state.selectedProjectPath, callerThreadId: state.selectedThreadId, prompt, images: imagePaths, profileId: state.profileId,
+        ...(voice ? { callerTurnId: voice.parentTurnId } : {})
+      });
+      typing.threadId = threadId;
+      if (voice) voice.threadId = threadId;
       await this.sessions.refresh();
       const thread = await this.waitForThread(threadId);
       if (!thread) {
-        throw new Error(`The new Codex chat ${threadId} was created, but its session file was not discovered yet.`);
+        throw new Error(`Чат ${threadId} создан в Codex Desktop, но ещё не появился в списке бриджа. Обновите список; повторно создавать его не нужно.`);
       }
 
       await this.selectThread(chatId, thread.id);
-      void this.watchCliRun(chatId, thread.id, run);
     } catch (error) {
-      this.activeCliRunsByChatId.delete(chatId);
+      typing?.stop();
+      this.forgetVoiceReply(chatId, voice);
       throw error;
+    } finally {
+      this.creatingChats.delete(chatId);
+    }
+  }
+
+  private async startNewCliChat(chatId: number, prompt: string, imagePaths: string[], voiceTranscript?: string): Promise<void> {
+    if (this.creatingChats.has(chatId) || this.activeCliRunsByChatId.has(chatId)) {
+      await this.bot.sendMessage(chatId, "Дождитесь создания чата или завершения активного CLI-запуска.");
+      return;
+    }
+    this.creatingChats.add(chatId);
+    try {
+      const state = await this.store.getChatState(chatId);
+      if (!state.selectedProjectPath) {
+        await this.bot.sendMessage(chatId, "Сначала выберите проект.");
+        return;
+      }
+      const run = this.cliBridge.createSession({ cwd: state.selectedProjectPath, images: imagePaths, profileId: state.profileId, prompt });
+      const voice = voiceTranscript ? this.rememberVoiceReply(chatId, null, state.language, voiceTranscript) : undefined;
+      this.activeCliRunsByChatId.set(chatId, { run, threadId: null });
+      const typing = this.startTyping(chatId, null);
+      void run.completed.then(typing.stop, typing.stop);
+      try {
+        const threadId = await run.threadStarted;
+        if (!threadId) throw new Error("Codex CLI did not report a thread id for the new chat.");
+        typing.threadId = threadId;
+        if (voice) voice.threadId = threadId;
+        const activeRun = this.activeCliRunsByChatId.get(chatId);
+        if (activeRun) activeRun.threadId = threadId;
+        await this.sessions.refresh();
+        const thread = await this.waitForThread(threadId);
+        if (!thread) throw new Error(`CLI-чат ${threadId} создан, но ещё не появился в списке. Обновите список.`);
+        await this.selectThread(chatId, thread.id);
+        void this.watchCliRun(chatId, thread.id, run, voice);
+      } catch (error) {
+        typing.stop();
+        this.forgetVoiceReply(chatId, voice);
+        void this.watchCliRun(chatId, this.activeCliRunsByChatId.get(chatId)?.threadId ?? "", run);
+        throw error;
+      }
+    } finally {
+      this.creatingChats.delete(chatId);
     }
   }
 
@@ -1384,8 +1831,30 @@ export class TelegramCodexBridge {
       delivered.add(thread.lastAssistantMessage.fingerprint);
     }
 
+    const typing = this.typingByChatId.get(chatId);
+    const lastTurn = thread.lastTurnStart ?? null;
+    if (thread.lastTurnEnd) {
+      const endedTurn = lastTurn && lastTurn.startedAt <= thread.lastTurnEnd.completedAt ? lastTurn : null;
+      this.finishTypingForTurn(chatId, thread.id, thread.lastTurnEnd, endedTurn);
+    }
+    if (thread.lastAssistantMessage?.phase === "final") {
+      this.finishTypingForFinal(chatId, thread.id, thread.lastAssistantMessage);
+    }
+    const initialTurn = lastTurn && (!thread.lastTurnEnd || lastTurn.startedAt > thread.lastTurnEnd.completedAt) ? lastTurn : null;
     const tailer = new SessionFileTailer({
       filePath: thread.sessionFilePath,
+      initialTurn,
+      onTurnStart: () => { this.commentaryDraftsByChatId.delete(chatId); },
+      onTurnEnd: (turnEnd, turn) => {
+        this.commentaryDraftsByChatId.delete(chatId);
+        this.finishTypingForTurn(chatId, thread.id, turnEnd, turn);
+        this.takeVoiceReply(chatId, thread.id, turnEnd.completedAt, turn);
+        const input = this.replyInputByChatId.get(chatId);
+        if (input?.threadId === thread.id && sameSessionTurn(input.continuedTurn, turn)) {
+          this.forgetVoiceReply(chatId, input.voice);
+          this.replyInputByChatId.delete(chatId);
+        }
+      },
       onAssistantMessage: async (message) => {
         const activeState = await this.store.getChatState(chatId);
         if (activeState.selectedThreadId !== thread.id) {
@@ -1399,29 +1868,125 @@ export class TelegramCodexBridge {
 
         knownFingerprints.add(message.fingerprint);
         this.deliveredFingerprintsByChatId.set(chatId, knownFingerprints);
+        if (message.phase === "final") this.finishTypingForFinal(chatId, thread.id, message);
 
+        const timestamp = Date.parse(message.timestamp);
+        const input = this.replyInputByChatId.get(chatId);
+        const continued = input?.threadId === thread.id && timestamp >= input.startedAt &&
+          sameSessionTurn(input.continuedTurn, message.turn);
+        const exactVoice = this.findVoiceReply(chatId, thread.id, timestamp, message.turn);
+        const voice = continued ? input.voice : exactVoice;
+        if (message.phase !== "commentary") {
+          this.forgetVoiceReply(chatId, voice);
+          if (continued) this.replyInputByChatId.delete(chatId);
+        }
         if (!shouldMirrorMessage(activeState.notificationMode, message)) {
           return;
         }
 
-        const prefix = message.phase === "commentary" ? "[Codex commentary]\n\n" : "";
-        await this.sendAssistantMessage(chatId, `${prefix}${message.text}`, thread.cwd || activeState.selectedProjectPath);
+        await this.mirrorAssistantMessage(chatId, message, thread.cwd || activeState.selectedProjectPath, voice);
       },
       pollIntervalMs: this.config.pollIntervalMs
     });
 
-    await tailer.start();
+    await tailer.start(typing?.threadId === thread.id ? thread.sessionFileSize : undefined);
     this.tailersByChatId.set(chatId, tailer);
+  }
+
+  private rememberVoiceReply(chatId: number, threadId: string | null, language: LanguageCode, transcript: string): VoiceReply {
+    const reply: VoiceReply = { transcript, language, threadId, startedAt: Date.now() };
+    this.setVoiceReplies(chatId, [...(this.pendingVoiceReplies.get(chatId) ?? []), reply].slice(-32));
+    return reply;
+  }
+
+  private setVoiceReplies(chatId: number, replies: VoiceReply[]): void {
+    if (replies.length) this.pendingVoiceReplies.set(chatId, replies);
+    else this.pendingVoiceReplies.delete(chatId);
+  }
+
+  private forgetVoiceReply(chatId: number, reply?: VoiceReply): void {
+    const pending = this.pendingVoiceReplies.get(chatId);
+    if (reply && pending) this.setVoiceReplies(chatId, pending.filter(candidate => candidate !== reply));
+  }
+
+  private findVoiceReply(chatId: number, threadId: string, timestamp: number, turn?: SessionTurnStart | null): VoiceReply | undefined {
+    return this.pendingVoiceReplies.get(chatId)?.find(candidate => {
+      if (candidate.threadId !== threadId) return false;
+      if (candidate.parentTurnId) return candidate.parentTurnId === turn?.parentTurnId;
+      return !turn?.parentTurnId && timestamp >= candidate.startedAt &&
+        (!turn || turn.startedAt >= candidate.startedAt);
+    });
+  }
+
+  private takeVoiceReply(chatId: number, threadId: string, timestamp: number, turn?: SessionTurnStart | null): VoiceReply | undefined {
+    const reply = this.findVoiceReply(chatId, threadId, timestamp, turn);
+    this.forgetVoiceReply(chatId, reply);
+    return reply;
+  }
+
+  private startTyping(chatId: number, threadId: string | null): TypingState {
+    this.typingByChatId.get(chatId)?.stop();
+    const controller = new AbortController();
+    let sending = false;
+    const state: TypingState = {
+      threadId,
+      startedAt: Date.now(),
+      continuedTurn: threadId ? this.tailersByChatId.get(chatId)?.activeTurn ?? null : null,
+      stop: () => {
+        clearInterval(timer);
+        controller.abort();
+        if (this.typingByChatId.get(chatId) === state) this.typingByChatId.delete(chatId);
+      }
+    };
+    const refresh = async () => {
+      if (controller.signal.aborted || sending) return;
+      // Bound orphaned indicators if Codex exits without recording a terminal event.
+      if (Date.now() - state.startedAt > 30 * 60_000) {
+        state.stop();
+        return;
+      }
+      sending = true;
+      try {
+        await this.bot.sendTyping(chatId, controller.signal);
+      } catch {
+        // A cosmetic Telegram action must not affect prompt delivery.
+      } finally {
+        sending = false;
+      }
+    };
+    const timer = setInterval(() => void refresh(), 4_000);
+    timer.unref();
+    this.typingByChatId.set(chatId, state);
+    void refresh();
+    return state;
+  }
+
+  private finishTypingForFinal(chatId: number, threadId: string, message: AssistantMessage): void {
+    this.finishTypingForTurn(chatId, threadId, { completedAt: Date.parse(message.timestamp), startedAt: null }, message.turn);
+  }
+
+  private finishTypingForTurn(chatId: number, threadId: string, end: SessionTurnEnd, turn?: SessionTurnStart | null): void {
+    const typing = this.typingByChatId.get(chatId);
+    if (!typing || typing.threadId !== threadId || !Number.isFinite(end.completedAt) || end.completedAt < typing.startedAt) return;
+    if (!sameSessionTurn(typing.continuedTurn, turn)) {
+      // Completion events use whole seconds. An older unrelated turn must not stop a newer indicator.
+      const earliest = end.startedAt === null ? typing.startedAt : Math.floor(typing.startedAt / 1000) * 1000;
+      const startedAt = end.startedAt ?? turn?.startedAt;
+      if (startedAt !== undefined && startedAt < earliest) return;
+    }
+    typing.stop();
   }
 
   private async stopTailer(chatId: number): Promise<void> {
     const tailer = this.tailersByChatId.get(chatId);
     if (!tailer) {
+      this.commentaryDraftsByChatId.delete(chatId);
       return;
     }
 
     tailer.stop();
     this.tailersByChatId.delete(chatId);
+    this.commentaryDraftsByChatId.delete(chatId);
   }
 
   private async toggleFavoriteThread(chatId: number, messageId?: number): Promise<void> {
@@ -1462,7 +2027,7 @@ export class TelegramCodexBridge {
     return null;
   }
 
-  private async watchCliRun(chatId: number, threadId: string, run: CodexCliRun): Promise<void> {
+  private async watchCliRun(chatId: number, threadId: string, run: CodexCliRun, voice?: VoiceReply): Promise<void> {
     try {
       const result = await run.completed;
       await this.sessions.refresh();
@@ -1473,17 +2038,36 @@ export class TelegramCodexBridge {
       }
 
       if (result.interrupted) {
+        this.forgetVoiceReply(chatId, voice);
         return;
       }
 
       if (result.exitCode !== 0) {
+        this.forgetVoiceReply(chatId, voice);
         const detail = result.errorText || `Codex CLI exited with code ${result.exitCode}.`;
         await this.bot.sendMessage(chatId, `Codex CLI error: ${detail}`);
       }
     } catch (error) {
+      this.forgetVoiceReply(chatId, voice);
       this.activeCliRunsByChatId.delete(chatId);
       await this.bot.sendMessage(chatId, `Codex CLI failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  private async resolveProjectPath(chatId: number, projectKey: string): Promise<string | null> {
+    const cachedPath = this.pathByProjectKey.get(projectKey);
+    if (cachedPath) return cachedPath;
+
+    const state = await this.store.getChatState(chatId);
+    if (state.selectedProjectPath && this.getProjectKey(state.selectedProjectPath) === projectKey) {
+      return state.selectedProjectPath;
+    }
+
+    // Project keys in Telegram messages outlive this process's in-memory index.
+    for (const project of await this.sessions.listProjects(this.config.projectsRoot)) {
+      this.getProjectKey(project.path);
+    }
+    return this.pathByProjectKey.get(projectKey) ?? null;
   }
 
   private getProjectKey(projectPath: string): string {
@@ -1503,7 +2087,18 @@ export class TelegramCodexBridge {
       return false;
     }
 
-    if (this.config.allowedTelegramUserId !== null && from.id === this.config.allowedTelegramUserId) {
+    const matchesUserId = this.config.allowedTelegramUserId !== null && from.id === this.config.allowedTelegramUserId;
+    const matchesUsername = Boolean(
+      from.username &&
+        this.config.allowedTelegramUsername &&
+        from.username.toLowerCase() === this.config.allowedTelegramUsername.toLowerCase()
+    );
+
+    if (this.config.allowedTelegramUserId !== null && this.config.allowedTelegramUsername) {
+      return matchesUserId && matchesUsername;
+    }
+
+    if (matchesUserId) {
       return true;
     }
 
@@ -1518,7 +2113,7 @@ export class TelegramCodexBridge {
       return false;
     }
 
-    return (from.username || "").toLowerCase() === this.config.allowedTelegramUsername.toLowerCase();
+    return matchesUsername;
   }
 
   private logUnauthorized(from?: User): void {
@@ -1543,29 +2138,80 @@ export class TelegramCodexBridge {
   }
 }
 
+export function buildTelegramCommands(): Array<{ command: string; description: string }> {
+  return [
+    { command: "unlink", description: "Unlink the selected Codex chat" },
+    { command: "start", description: "Open the main menu" },
+    { command: "projects", description: "Show local projects" },
+    { command: "chats", description: "Show chats for the selected project" },
+    { command: "last", description: "Show the last assistant reply" },
+    { command: "status", description: "Show bridge status" },
+    { command: "where", description: "Show the current project and chat" },
+    { command: "usage", description: "Show local Codex usage windows" },
+    { command: "refresh", description: "Refresh projects and chats" },
+    { command: "codex_status", description: "Show Codex Desktop status" },
+    { command: "codex_start", description: "Start Codex Desktop" },
+    { command: "codex_stop", description: "Stop Codex Desktop" },
+    { command: "interrupt", description: "Interrupt the current Codex response" },
+    { command: "model", description: "Set the model for this Codex Desktop chat" },
+    { command: "reasoning", description: "Set reasoning for this Codex Desktop chat" },
+    { command: "search", description: "Search local projects and chats" },
+    { command: "new", description: "Create a new chat in the selected project" }
+  ];
+}
+
+function formatCodexDesktopStatus(prefix: string, status: {
+  installed: boolean;
+  installLocation: string | null;
+  packageFamilyName: string | null;
+  running: boolean;
+  uiProcessCount: number;
+  appServerProcessCount: number;
+}): string {
+  return [
+    prefix,
+    `Installed: ${status.installed ? "yes" : "no"}`,
+    `Running: ${status.running ? "yes" : "no"}`,
+    `UI processes: ${status.uiProcessCount}`,
+    `App server processes: ${status.appServerProcessCount}`,
+    `Package: ${status.packageFamilyName ?? "unknown"}`,
+    `Install location: ${status.installLocation ?? "unknown"}`
+  ].join("\n");
+}
+
+function formatVoiceQuote(reply: VoiceReply, maxTranscriptLength = Infinity): { text: string; entities: TelegramMessageEntity[] } {
+  const label = reply.language === "ru" ? "Вы сказали:" : "You said:";
+  const transcript = reply.transcript.length > maxTranscriptLength
+    ? reply.transcript.slice(0, safeTextBreak(reply.transcript, maxTranscriptLength - 1)).trimEnd() + "…"
+    : reply.transcript;
+  return {
+    text: `${label} ${transcript}\n\n`,
+    entities: [
+      { type: "bold", offset: 0, length: label.length },
+      { type: "italic", offset: label.length + 1, length: transcript.length }
+    ]
+  };
+}
+
+function sameSessionTurn(first?: SessionTurnStart | null, second?: SessionTurnStart | null): boolean {
+  return !!first && !!second && first.startedAt === second.startedAt && first.parentTurnId === second.parentTurnId;
+}
+
 function buildAttachmentPrompt(
   filePath: string,
   kind: SavedTelegramAttachment["kind"],
   originalName: string,
-  caption: string | null,
-  voiceTranscription: VoiceTranscriptionResult | null
+  caption: string | null
 ): string {
   const instruction =
     kind === "photo"
       ? "Use the local image and describe what you see or apply the user's request to it."
-      : kind === "voice"
-        ? voiceTranscription?.text
-          ? "Use the local transcript as the primary content of this Telegram voice message. The original audio file is still available on disk if needed."
-          : "This is a Telegram voice message saved as a local audio file. Local transcription did not produce text, so inspect the audio file if needed."
-        : "Open the local file directly from disk and use it for the requested task.";
+      : "Open the local file directly from disk and use it for the requested task.";
 
   const lines = [
     caption ? `User note: ${caption}` : "Please inspect the Telegram attachment.",
     `Local file: ${filePath}`,
     `Original file name: ${originalName}`,
-    voiceTranscription?.text ? `Local voice transcript: ${voiceTranscription.text}` : null,
-    voiceTranscription?.error ? `Local voice transcription error: ${voiceTranscription.error}` : null,
-    voiceTranscription ? `Local voice transcription elapsed: ${voiceTranscription.elapsedMs} ms` : null,
     instruction
   ].filter(Boolean);
 
@@ -1612,18 +2258,33 @@ function clampPage(page: number, totalPages: number): number {
   return Math.min(page, totalPages - 1);
 }
 
+function safeTextBreak(text: string, index: number): number {
+  const preceding = text.charCodeAt(index - 1);
+  return preceding >= 0xd800 && preceding <= 0xdbff ? index - 1 : index;
+}
+
+function appendCommentaryParts(existingParts: string[], nextPart: string, maxLength = 3500): string[] {
+  const normalizedNextPart = nextPart.trim();
+  if (!normalizedNextPart) {
+    return existingParts;
+  }
+
+  const parts = [...existingParts, normalizedNextPart];
+  while (parts.length > 1 && parts.join("\n\n").length > maxLength) {
+    parts.shift();
+  }
+
+  if (parts.join("\n\n").length <= maxLength) {
+    return parts;
+  }
+
+  return [normalizedNextPart.slice(-maxLength).replace(/^[\uDC00-\uDFFF]/, "").trim()];
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
-}
-
-function extensionForVoiceMimeType(mimeType: string | undefined): string {
-  if (mimeType?.toLowerCase().includes("mpeg")) {
-    return ".mp3";
-  }
-
-  return ".ogg";
 }
 
 function extractOutgoingFileCandidates(text: string): OutgoingTelegramAttachment[] {
@@ -1821,7 +2482,7 @@ function truncateCaption(value: string, maxLength = 1024): string {
 
 function describeTransport(thread: ThreadInfo, language: LanguageCode): string {
   if (thread.transportKind === "ipc") {
-    return language === "ru" ? "Desktop IPC (CLI fallback доступен)" : "Desktop IPC (CLI fallback available)";
+    return "Codex Desktop";
   }
 
   return language === "ru" ? "Локальная CLI-сессия Codex" : "Local Codex CLI session";
@@ -1931,7 +2592,7 @@ function splitText(text: string, maxLength = 3500): string[] {
   while (remaining.length > maxLength) {
     let splitIndex = remaining.lastIndexOf("\n", maxLength);
     if (splitIndex < maxLength / 2) {
-      splitIndex = maxLength;
+      splitIndex = safeTextBreak(remaining, maxLength);
     }
 
     result.push(remaining.slice(0, splitIndex).trim());

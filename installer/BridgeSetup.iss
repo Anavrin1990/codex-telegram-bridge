@@ -1,0 +1,312 @@
+#ifndef StageDir
+  #error StageDir must point to a verified runtime payload
+#endif
+#ifndef AppVersion
+  #error AppVersion must match package.json
+#endif
+
+[Setup]
+AppName=Codex Telegram Bridge
+AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+AppId={{C869F49B-18BD-4531-B2F3-AC9A835A648D}
+AppPublisher=Codex Telegram Bridge contributors
+DefaultDirName={localappdata}\Programs\CodexTelegramBridge
+DisableDirPage=yes
+UsePreviousAppDir=no
+DefaultGroupName=Codex Telegram Bridge
+DisableProgramGroupPage=yes
+UninstallDisplayIcon={app}\current\BridgeTray.exe
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+CloseApplications=no
+RestartApplications=no
+AppMutex=CodexTelegramBridge.BridgeTray.SingleInstance
+SetupMutex=CodexTelegramBridge.Installation
+UsePreviousTasks=no
+LicenseFile={#StageDir}\LICENSE
+SetupIconFile={#StageDir}\Assets\bridge-tray.ico
+OutputBaseFilename=CodexTelegramBridge-Setup-win-x64
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+
+[Tasks]
+Name: "autostart"; Description: "Start Codex Telegram Bridge when I sign in"; Flags: unchecked; Check: IsFreshSetup
+
+[Files]
+Source: "{#StageDir}\*"; DestDir: "{app}\incoming"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
+
+[Icons]
+Name: "{autoprograms}\Codex Telegram Bridge"; Filename: "{app}\current\BridgeTray.exe"; WorkingDir: "{app}\current"
+
+[Code]
+const
+  ReparsePoint = $400;
+  DirectoryAttribute = $10;
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  ApprovalKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  RunName = 'CodexTelegramBridgeInstalledTray';
+var
+  ActivationFailed: Boolean;
+  HasOldRuntime: Boolean;
+
+function GetAttrs(Path: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function ProductPath(const Name: String): String;
+begin
+  Result := AddBackslash(ExpandConstant('{app}')) + Name;
+end;
+
+function OwnInstallPath: Boolean;
+var
+  AppDir, Expected: String;
+  Attrs, ParentAttrs: LongWord;
+begin
+  AppDir := ExpandConstant('{app}');
+  Expected := ExpandConstant('{localappdata}\Programs\CodexTelegramBridge');
+  Attrs := GetAttrs(AppDir);
+  ParentAttrs := GetAttrs(ExtractFileDir(Expected));
+  Result := (CompareText(AppDir, Expected) = 0) and
+    ((Attrs = LongWord($FFFFFFFF)) or (((Attrs and DirectoryAttribute) <> 0) and ((Attrs and ReparsePoint) = 0))) and
+    ((ParentAttrs = LongWord($FFFFFFFF)) or (((ParentAttrs and DirectoryAttribute) <> 0) and ((ParentAttrs and ReparsePoint) = 0)));
+end;
+
+function PlainTree(const Path: String): Boolean;
+var
+  Attrs: LongWord;
+  Item: TFindRec;
+begin
+  Attrs := GetAttrs(Path);
+  Result := (Attrs = LongWord($FFFFFFFF)) or
+    (((Attrs and DirectoryAttribute) <> 0) and ((Attrs and ReparsePoint) = 0));
+  if not Result or (Attrs = LongWord($FFFFFFFF)) then
+    exit;
+  if FindFirst(AddBackslash(Path) + '*', Item) then
+  begin
+    try
+      repeat
+        if (Item.Name <> '.') and (Item.Name <> '..') then
+        begin
+          if ((Item.Attributes and ReparsePoint) <> 0) or
+             (((Item.Attributes and DirectoryAttribute) <> 0) and
+              not PlainTree(AddBackslash(Path) + Item.Name)) then
+          begin
+            Result := False;
+            exit;
+          end;
+        end;
+      until not FindNext(Item);
+    finally
+      FindClose(Item);
+    end;
+  end;
+end;
+
+function IsRuntime(const Path: String): Boolean;
+begin
+  Result := FileExists(AddBackslash(Path) + 'installed-runtime.json');
+end;
+
+function DeleteProductTree(const Name: String): Boolean;
+var
+  Path: String;
+begin
+  Result := False;
+  if not OwnInstallPath then exit;
+  Path := ProductPath(Name);
+  if not PlainTree(Path) then exit;
+  if DirExists(Path) then
+    Result := DelTree(Path, True, True, True)
+  else
+    Result := True;
+end;
+
+function IsFreshSetup: Boolean;
+begin
+  Result := not IsRuntime(ProductPath('current')) and not IsRuntime(ProductPath('previous'));
+end;
+
+function InstalledExecutable: String;
+begin
+  Result := ProductPath('current\BridgeTray.exe');
+end;
+
+function ExistingRuntimeRunning: Boolean;
+var
+  Locator, Service, Processes, Item: Variant;
+  I: Integer;
+  ExePath, Root: String;
+begin
+  Result := False;
+  Root := Lowercase(AddBackslash(ExpandConstant('{app}')));
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Service := Locator.ConnectServer('.', 'root\cimv2');
+  Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''node.exe'' OR Name = ''BridgeTray.exe''');
+  for I := 0 to Processes.Count - 1 do
+  begin
+    Item := Processes.ItemIndex(I);
+    if not VarIsNull(Item.ExecutablePath) then
+    begin
+      ExePath := Item.ExecutablePath;
+      ExePath := Lowercase(ExePath);
+      if Pos(Root, ExePath) = 1 then
+      begin
+        Result := True;
+        exit;
+      end;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Current, Incoming, Previous, Owner: String;
+begin
+  Result := 'Setup only writes to the dedicated per-user Codex Telegram Bridge installation folder.';
+  if not OwnInstallPath then exit;
+  Current := ProductPath('current');
+  Incoming := ProductPath('incoming');
+  Previous := ProductPath('previous');
+  Owner := ProductPath('.bridge-installation');
+  Result := 'The Bridge folders contain unexpected files or links. Setup did not touch them.';
+  if not PlainTree(Current) or not PlainTree(Incoming) or not PlainTree(Previous) then exit;
+  if (DirExists(Current) and not IsRuntime(Current)) or
+     (DirExists(Previous) and not IsRuntime(Previous)) or
+     (DirExists(Incoming) and not FileExists(Owner)) then exit;
+
+  try
+    Result := 'Quit Codex Telegram Bridge from its tray menu, then retry. Codex Desktop can stay open.';
+    if ExistingRuntimeRunning then exit;
+  except
+    Log('Unable to check Bridge processes: ' + GetExceptionMessage);
+    Result := 'Setup could not check whether Bridge is running. Restore Windows WMI and retry.';
+    exit;
+  end;
+
+  Result := 'Setup could not recover the previous Bridge installation. No user data was changed.';
+  if DirExists(Previous) and not DirExists(Current) then
+    if not RenameFile(Previous, Current) then exit;
+  HasOldRuntime := IsRuntime(Current);
+  if not DeleteProductTree('incoming') or not DeleteProductTree('previous') then exit;
+
+  Result := 'The per-user installation folder is not writable.';
+  if not ForceDirectories(ExpandConstant('{app}')) then exit;
+  if not FileExists(Owner) then
+    if not SaveStringToFile(Owner, 'Codex Telegram Bridge installation' + #13#10, False) then exit;
+  Result := '';
+end;
+
+procedure ActivatePayload;
+var
+  Current, Incoming, Previous: String;
+  Activated: Boolean;
+begin
+  Current := ProductPath('current');
+  Incoming := ProductPath('incoming');
+  Previous := ProductPath('previous');
+  if not IsRuntime(Incoming) or
+     not FileExists(AddBackslash(Incoming) + 'BridgeTray.exe') or
+     not FileExists(AddBackslash(Incoming) + 'runtime\node.exe') or
+     not FileExists(AddBackslash(Incoming) + 'dist\index.js') then
+    RaiseException('The staged installer payload is incomplete.');
+  if ExistingRuntimeRunning then
+    RaiseException('Quit the Bridge tray before updating. Codex Desktop can stay open.');
+  if HasOldRuntime then
+    if not RenameFile(Current, Previous) then
+      RaiseException('Setup could not move the current Bridge version. It is unchanged.');
+
+  #ifdef TestFailActivation
+    Activated := False;
+  #else
+    Activated := RenameFile(Incoming, Current);
+  #endif
+  if not Activated then
+  begin
+    if HasOldRuntime then
+      if not RenameFile(Previous, Current) then
+        RaiseException('Activation failed. Your old version is in the previous folder. Run Setup again to recover it.');
+    RaiseException('Activation failed. The previous Bridge version and user data were preserved.');
+  end;
+
+  if not HasOldRuntime and WizardIsTaskSelected('autostart') then
+    if not RegWriteStringValue(HKCU, RunKey, RunName, '"' + InstalledExecutable + '"') then
+      Log('Unable to set autostart. It can be enabled in the Bridge tray.');
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var
+  ErrorText: String;
+begin
+  if Step = ssPostInstall then
+  begin
+    try
+      ActivatePayload;
+    except
+      ActivationFailed := True;
+      ErrorText := GetExceptionMessage;
+      Log(ErrorText);
+      SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
+    end;
+  end;
+  if Step = ssDone then
+  begin
+    if not DeleteProductTree('incoming') then
+      Log('Could not remove the staging folder; the next setup will retry.');
+    if not ActivationFailed then
+      if not DeleteProductTree('previous') then
+        Log('Could not remove the old runtime; the next setup will retry.');
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if ActivationFailed then Result := 20 else Result := 0;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := False;
+  if not OwnInstallPath or
+     not FileExists(ProductPath('.bridge-installation')) or
+     not PlainTree(ProductPath('current')) or not PlainTree(ProductPath('incoming')) or
+     not PlainTree(ProductPath('previous')) then
+  begin
+    SuppressibleMsgBox('The installation folders are not safe to remove. No user data was changed.', mbError, MB_OK, IDOK);
+    exit;
+  end;
+  try
+    if ExistingRuntimeRunning then
+    begin
+      SuppressibleMsgBox('Quit Codex Telegram Bridge before uninstalling. Codex Desktop can stay open.', mbError, MB_OK, IDOK);
+      exit;
+    end;
+  except
+    Log('Unable to check Bridge processes: ' + GetExceptionMessage);
+    exit;
+  end;
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  RunCommand: String;
+begin
+  if Step = usUninstall then
+  begin
+    if not DeleteProductTree('current') or not DeleteProductTree('incoming') or
+       not DeleteProductTree('previous') then
+    begin
+      SuppressibleMsgBox('Bridge program files could not be removed. Quit Bridge and retry.', mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    if RegQueryStringValue(HKCU, RunKey, RunName, RunCommand) and
+       (CompareText(RunCommand, '"' + InstalledExecutable + '"') = 0) then
+      RegDeleteValue(HKCU, RunKey, RunName);
+    RegDeleteValue(HKCU, ApprovalKey, RunName);
+    DeleteFile(ProductPath('.bridge-installation'));
+  end;
+end;

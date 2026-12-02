@@ -1,0 +1,52 @@
+name: Build and test Windows Setup
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.23.0'
+          cache: npm
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Install exact source dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify source and tray layout
+        run: |
+          npm run check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet run --project BridgeTray.Tests -- --runtime-layout-tests
+      - name: Compile production installer and rollback fixture
+        run: ./scripts/pack-release.ps1 -BuildFailureFixture
+      - name: Verify installation and upgrade on a disposable Windows runner
+        run: ./scripts/test-windows-installer.ps1 -ReleasePath release
+      - name: Save installer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-logs
+          path: release/*.log
+          if-no-files-found: ignore
+      - name: Save Setup and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-telegram-bridge-setup-win-x64
+          path: |
+            release/CodexTelegramBridge-Setup-win-x64.exe
+            release/CodexTelegramBridge-Setup-win-x64.exe.sha256
+          if-no-files-found: error

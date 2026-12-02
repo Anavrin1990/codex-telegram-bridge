@@ -9,6 +9,8 @@ export interface VoiceTranscriberConfig {
   ffmpegPath: string;
   language: string;
   modelPath: string;
+  pythonPath?: string;
+  cudaDllDir?: string;
   timeoutMs: number;
   useGpu: boolean;
 }
@@ -21,33 +23,83 @@ export interface VoiceTranscriptionResult {
 }
 
 export class LocalVoiceTranscriber {
-  constructor(private readonly config: VoiceTranscriberConfig) {}
+  constructor(private readonly config: VoiceTranscriberConfig, private readonly run = runProcess) {}
 
-  async transcribe(filePath: string): Promise<VoiceTranscriptionResult> {
+  async transcribe(input: string | Buffer): Promise<VoiceTranscriptionResult> {
     const startedAt = Date.now();
 
     if (!this.config.enabled) {
       return this.buildResult(startedAt, null, "Voice transcription is disabled.");
     }
 
-    try {
-      const modelStat = await fs.stat(this.config.modelPath);
-      if (!modelStat.isFile()) {
-        return this.buildResult(startedAt, null, `Voice transcription model is not a file: ${this.config.modelPath}`);
-      }
-    } catch {
-      return this.buildResult(startedAt, null, `Voice transcription model was not found: ${this.config.modelPath}`);
-    }
+    const modelError = await this.validateModel();
+    if (modelError) return this.buildResult(startedAt, null, modelError);
 
     const transcriptsDir = path.join(this.config.dataDir, "voice-transcripts");
     await fs.mkdir(transcriptsDir, { recursive: true });
-    const destinationPath = path.join(transcriptsDir, `${crypto.randomUUID()}.txt`);
+    let lastError: string | null = null;
+    for (const useGpu of [this.config.useGpu, false]) {
+      const destinationPath = path.join(transcriptsDir, `${crypto.randomUUID()}.txt`);
+      try {
+        const completed = this.config.pythonPath
+          ? await this.transcribeWithPython(this.config.pythonPath, input, destinationPath, useGpu)
+          : await this.transcribeWithFfmpeg(input, destinationPath, useGpu);
+
+        if (completed.ok) {
+          try {
+            const text = (await fs.readFile(destinationPath, "utf8")).trim();
+            if (text) return this.buildResult(startedAt, text, null);
+            lastError = "Voice transcription produced an empty result.";
+          } catch (error) {
+            lastError = `Voice transcription output was not readable: ${formatError(error)}`;
+          }
+        } else {
+          lastError = completed.error;
+        }
+      } finally {
+        await fs.unlink(destinationPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") process.stderr.write("[voice] Temporary transcript could not be removed.\n");
+        });
+      }
+      if (useGpu) process.stderr.write("[voice] CUDA transcription produced no result; retrying on CPU.\n");
+    }
+    return this.buildResult(startedAt, null, lastError);
+  }
+
+  private async validateModel(): Promise<string | null> {
+    const files = this.config.pythonPath
+      ? ["model.bin", "config.json", "tokenizer.json"].map(name => path.join(this.config.modelPath, name))
+      : [this.config.modelPath];
+    for (const file of files) {
+      const stat = await fs.stat(file).catch(() => null);
+      if (!stat?.isFile()) return `Voice transcription model file was not found: ${file}`;
+    }
+    if (this.config.pythonPath) {
+      const vocabulary = await Promise.all(["vocabulary.txt", "vocabulary.json"].map(name =>
+        fs.stat(path.join(this.config.modelPath, name)).catch(() => null)));
+      if (!vocabulary.some(stat => stat?.isFile())) return "Voice transcription model vocabulary was not found.";
+    }
+    return null;
+  }
+
+  private transcribeWithPython(python: string, input: string | Buffer, destinationPath: string, useGpu: boolean): Promise<ProcessResult> {
+    const cudaArgs = useGpu && this.config.cudaDllDir ? [path.resolve(this.config.cudaDllDir)] : [];
+    const args = [
+      "-I", path.join(__dirname, "..", "scripts", "transcribe-faster-whisper.py"),
+      typeof input === "string" ? path.resolve(input) : "-",
+      path.resolve(this.config.modelPath), path.resolve(destinationPath),
+      normalizeLanguage(this.config.language), useGpu ? "cuda" : "cpu", ...cudaArgs
+    ];
+    return this.run(python, args, this.config.timeoutMs, typeof input === "string" ? undefined : input);
+  }
+
+  private transcribeWithFfmpeg(input: string | Buffer, destinationPath: string, useGpu: boolean): Promise<ProcessResult> {
     const filter = [
       `model='${escapeFfmpegFilterValue(this.config.modelPath)}'`,
       `language=${normalizeLanguage(this.config.language)}`,
       `destination='${escapeFfmpegFilterValue(destinationPath)}'`,
       "format=text",
-      `use_gpu=${this.config.useGpu ? "true" : "false"}`
+      `use_gpu=${useGpu ? "true" : "false"}`
     ].join(":");
 
     const args = [
@@ -55,7 +107,7 @@ export class LocalVoiceTranscriber {
       "-nostdin",
       "-y",
       "-i",
-      filePath,
+      typeof input === "string" ? input : "pipe:0",
       "-af",
       `whisper=${filter}`,
       "-f",
@@ -63,17 +115,7 @@ export class LocalVoiceTranscriber {
       "-"
     ];
 
-    const completed = await runProcess(this.config.ffmpegPath, args, this.config.timeoutMs);
-    if (!completed.ok) {
-      return this.buildResult(startedAt, null, completed.error);
-    }
-
-    try {
-      const text = (await fs.readFile(destinationPath, "utf8")).trim();
-      return this.buildResult(startedAt, text || null, text ? null : "Voice transcription produced an empty result.");
-    } catch (error) {
-      return this.buildResult(startedAt, null, `Voice transcription output was not readable: ${formatError(error)}`);
-    }
+    return this.run(this.config.ffmpegPath, args, this.config.timeoutMs, typeof input === "string" ? undefined : input);
   }
 
   private buildResult(startedAt: number, text: string | null, error: string | null): VoiceTranscriptionResult {
@@ -91,13 +133,13 @@ interface ProcessResult {
   ok: boolean;
 }
 
-function runProcess(command: string, args: string[], timeoutMs: number): Promise<ProcessResult> {
+function runProcess(command: string, args: string[], timeoutMs: number, input?: Buffer): Promise<ProcessResult> {
   return new Promise((resolve) => {
     let stderr = "";
     let settled = false;
     let timedOut = false;
     const child = spawn(command, args, {
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: [input ? "pipe" : "ignore", "ignore", "pipe"],
       windowsHide: true
     });
 
@@ -116,8 +158,8 @@ function runProcess(command: string, args: string[], timeoutMs: number): Promise
       child.kill();
     }, timeoutMs);
 
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
       stderr += chunk;
     });
 
@@ -151,6 +193,11 @@ function runProcess(command: string, args: string[], timeoutMs: number): Promise
         ok: false
       });
     });
+    if (input && child.stdin) {
+      // A failed decoder can close its stdin before the write completes. Its exit status reports the error.
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    }
   });
 }
 

@@ -1,0 +1,12 @@
+# Public non-commercial Windows release
+
+> Work only in this isolated release checkout. Leave the existing installation and system dependencies intact.
+
+1. Preserve the upstream Git history and license, copy only approved files, validate authenticated repository/release access and audit staged content.
+2. Build and smoke-test a per-user installer with private Node/.NET runtimes, local user-data, backup/rollback, and reproducible Windows CI.
+3. Verify secure setup and optional voice dependency discovery/downloads. Keep CPU/NVIDIA packages app-local and require explicit installation.
+4. Add passive, stable-release update checks and a tray action. Download only after consent, verify size/hash and never execute unsigned downloads from the updater.
+5. Run full suites and independent high-effort review. Back up the running bridge, test a single instance of the candidate with Codex Desktop and Telegram, and restore the old autostart if any live test fails.
+6. Publish under the unchanged upstream non-commercial license, verify branch and release artifact, and document exact install/check/upgrade/recovery commands for people and agents.
+
+On Windows, sandboxed Git can fail in MSYS with `NtCreateDirectoryObject ... 0xC0000022`. For the approved read-only local clone or Git operation, rerun in the eligible native terminal. Do not treat this as a broken remote or replace Git history.

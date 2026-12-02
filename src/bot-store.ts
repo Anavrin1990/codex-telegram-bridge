@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { LanguageCode, NotificationMode, PendingActionState, PersistedChatState, ProfileId } from "./types";
+import { DESKTOP_MODEL_ID, DESKTOP_REASONING_LEVELS, DesktopModelOverrides, LanguageCode, NotificationMode, PendingActionState, PersistedChatState, ProfileId } from "./types";
 
 interface PersistedStoreShape {
   chatStates: Record<string, PersistedChatState>;
@@ -12,6 +12,7 @@ const PENDING_ACTION_TTL_MS = 30 * 60 * 1000;
 
 function createDefaultChatState(): PersistedChatState {
   return {
+    desktopOverrides: {},
     favoriteThreadIds: [],
     language: "ru",
     notificationMode: "all",
@@ -47,7 +48,7 @@ function dedupeLimited(values: string[], limit: number): string[] {
 }
 
 function normalizePendingAction(value: PendingActionState | null | undefined): PendingActionState | null {
-  if (!value || (value.type !== "new-chat" && value.type !== "search")) {
+  if (!value || (value.type !== "new-chat" && value.type !== "new-chat-cli" && value.type !== "search")) {
     return null;
   }
 
@@ -76,6 +77,12 @@ function normalizeProfileId(value: string | null | undefined): ProfileId {
 
 function normalizeChatState(state: Partial<PersistedChatState> | null | undefined, maxRecents: number): PersistedChatState {
   return {
+    desktopOverrides: Object.fromEntries(Object.entries(state?.desktopOverrides ?? {}).flatMap(([id, value]) => {
+      if (!/^[a-z\d][a-z\d-]{0,49}$/i.test(id) || !value || typeof value !== "object") return [];
+      const model = typeof value.model === "string" && DESKTOP_MODEL_ID.test(value.model) ? value.model : undefined;
+      const thinking = value.thinking && DESKTOP_REASONING_LEVELS.includes(value.thinking) ? value.thinking : undefined;
+      return model || thinking ? [[id, { ...(model ? { model } : {}), ...(thinking ? { thinking } : {}) }]] : [];
+    })),
     favoriteThreadIds: dedupeLimited(Array.isArray(state?.favoriteThreadIds) ? state.favoriteThreadIds : [], maxRecents),
     language: normalizeLanguage(state?.language),
     notificationMode: normalizeNotificationMode(state?.notificationMode),
@@ -96,6 +103,7 @@ function normalizeChatState(state: Partial<PersistedChatState> | null | undefine
 export class TelegramBotStore {
   private readonly filePath: string;
   private initialized = false;
+  private pendingSave: Promise<void> = Promise.resolve();
   private readonly maxRecents: number;
   private state: PersistedStoreShape = {
     chatStates: {},
@@ -140,7 +148,7 @@ export class TelegramBotStore {
     await this.init();
     return Object.keys(this.state.chatStates)
       .map((value) => Number(value))
-      .filter((value) => Number.isInteger(value));
+      .filter((value) => Number.isSafeInteger(value) && value > 0);
   }
 
   async getChatState(chatId: number): Promise<PersistedChatState> {
@@ -182,6 +190,16 @@ export class TelegramBotStore {
   async setProfileId(chatId: number, profileId: ProfileId): Promise<PersistedChatState> {
     return this.updateChatState(chatId, (state) => {
       state.profileId = profileId;
+    });
+  }
+
+  async setDesktopOverrides(chatId: number, threadId: string, patch: DesktopModelOverrides): Promise<PersistedChatState> {
+    return this.updateChatState(chatId, state => {
+      if (state.selectedThreadId !== threadId) return;
+      state.desktopOverrides = {
+        ...state.desktopOverrides,
+        [threadId]: { ...state.desktopOverrides[threadId], ...patch }
+      };
     });
   }
 
@@ -262,9 +280,14 @@ export class TelegramBotStore {
     return created;
   }
 
-  private async save(): Promise<void> {
+  private save(): Promise<void> {
     const temporaryPath = `${this.filePath}.tmp`;
-    await fs.writeFile(temporaryPath, JSON.stringify(this.state, null, 2), "utf8");
-    await fs.rename(temporaryPath, this.filePath);
+    const snapshot = JSON.stringify(this.state, null, 2);
+    const write = this.pendingSave.catch(() => {}).then(async () => {
+      await fs.writeFile(temporaryPath, snapshot, "utf8");
+      await fs.rename(temporaryPath, this.filePath);
+    });
+    this.pendingSave = write;
+    return write;
   }
 }

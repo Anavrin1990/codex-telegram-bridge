@@ -59,8 +59,9 @@ interface PendingRequest {
 const UNINITIALIZED_CLIENT_ID = "unknown-client";
 
 const METHOD_VERSIONS: Record<string, number> = {
-  "thread-follower-interrupt-turn": 1,
-  "thread-follower-start-turn": 1
+  "thread-owner-discovery": 1,
+  "thread-follower-interrupt-turn": 4,
+  "thread-follower-start-turn": 2
 };
 
 function getMethodVersion(method: string): number {
@@ -79,16 +80,31 @@ export class CodexIpcClient {
   private clientId = UNINITIALIZED_CLIENT_ID;
   private readonly clientType: string;
   private connectPromise: Promise<void> | null = null;
+  private autoReconnectAttemptCount = 0;
+  private readonly maxAutoReconnectAttempts: number;
   private readonly pipeName: string;
   private pendingResponses = new Map<string, PendingRequest>();
   private readBuffer = Buffer.alloc(0);
+  private readonly reconnectDelayMs: number;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private readonly requestTimeoutMs = 30000;
+  private readonly scheduleTimeout: (callback: () => void, delay: number) => NodeJS.Timeout;
   private socket: net.Socket | null = null;
 
-  constructor(pipeName: string, clientType = "telegram-bridge") {
+  constructor(
+    pipeName: string,
+    clientType = "telegram-bridge",
+    options: {
+      maxAutoReconnectAttempts?: number;
+      reconnectDelayMs?: number;
+      scheduleTimeout?: (callback: () => void, delay: number) => NodeJS.Timeout;
+    } = {}
+  ) {
     this.pipeName = pipeName;
     this.clientType = clientType;
+    this.maxAutoReconnectAttempts = options.maxAutoReconnectAttempts ?? 3;
+    this.reconnectDelayMs = options.reconnectDelayMs ?? 2000;
+    this.scheduleTimeout = options.scheduleTimeout ?? ((callback, delay) => setTimeout(callback, delay));
   }
 
   addAnyBroadcastHandler(handler: (frame: IpcBroadcastFrame) => void | Promise<void>): () => void {
@@ -117,6 +133,7 @@ export class CodexIpcClient {
         try {
           this.attachSocket(socket);
           await this.sendRequest("initialize", { clientType: this.clientType });
+          this.autoReconnectAttemptCount = 0;
           this.connectPromise = null;
           resolve();
         } catch (error) {
@@ -132,28 +149,37 @@ export class CodexIpcClient {
 
   async interruptTurn(conversationId: string): Promise<void> {
     await this.ensureReady();
-    const response = await this.sendRequest("thread-follower-interrupt-turn", { conversationId });
+    const response = await this.sendRequest("thread-follower-interrupt-turn", { conversationId, mode: "user-stop" });
     if (response.resultType !== "success") {
       throw new Error(response.error || "Codex IPC interrupt failed.");
     }
   }
 
-  async sendUserMessage(conversationId: string, cwd: string, text: string): Promise<IpcResponseFrame> {
+  async sendUserMessage(conversationId: string, cwd: string, text: string, images: string[] = []): Promise<IpcResponseFrame> {
     await this.ensureReady();
     return this.sendRequest("thread-follower-start-turn", {
       conversationId,
-      turnStartParams: {
-        attachments: [],
-        cwd,
-        input: [
-          {
-            text,
-            text_elements: [],
-            type: "text"
-          }
-        ]
+      turnStart: {
+        request: {
+          threadId: conversationId,
+          cwd,
+          clientUserMessageId: crypto.randomUUID(),
+          input: [
+            { text, text_elements: [], type: "text" },
+            ...images.map((imagePath) => ({ type: "localImage", path: imagePath }))
+          ]
+        },
+        context: { inheritThreadSettings: true }
       }
     });
+  }
+
+  async discoverThreadOwner(conversationId: string): Promise<string | null> {
+    await this.ensureReady();
+    const response = await this.sendRequest("thread-owner-discovery", { hostId: "local", conversationId });
+    if (response.resultType === "success") return response.handledByClientId ?? null;
+    if (response.error?.includes("no-client-found")) return null;
+    throw new Error(response.error || "Codex IPC owner discovery failed.");
   }
 
   private async ensureReady(): Promise<void> {
@@ -258,14 +284,21 @@ export class CodexIpcClient {
       this.pendingResponses.delete(requestId);
     }
 
-    if (!this.reconnectTimer) {
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        void this.connect().catch(() => {
-          // The bot retries on the next request.
-        });
-      }, 2000);
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer || this.autoReconnectAttemptCount >= this.maxAutoReconnectAttempts) {
+      return;
     }
+
+    this.autoReconnectAttemptCount += 1;
+    this.reconnectTimer = this.scheduleTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect().catch(() => {
+        this.scheduleReconnect();
+      });
+    }, this.reconnectDelayMs);
   }
 
   private reply(frame: IpcClientDiscoveryResponseFrame | IpcResponseFrame): void {

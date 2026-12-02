@@ -1,16 +1,21 @@
 {
   "name": "codex-telegram-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": false,
   "description": "Self-hosted Telegram bridge for local Codex Desktop",
   "license": "SEE LICENSE IN LICENSE",
   "main": "dist/index.js",
+  "bin": {
+    "codex-desktop-cli": "dist/codex-desktop-cli.js"
+  },
   "scripts": {
     "build": "rimraf dist && tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/index.ts",
     "pack:release": "powershell -ExecutionPolicy Bypass -File scripts\\pack-release.ps1",
-    "start": "node dist/index.js"
+    "publish:tray": "dotnet publish BridgeTray\\BridgeTray.csproj -c Release -o tray-dist",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test tests/**/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^25.5.2",
