@@ -32,7 +32,9 @@ function Invoke-Setup {
 }
 
 function Get-Autostart {
-    Get-ItemPropertyValue -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+    if ($null -eq $key) { return $null }
+    try { $key.GetValue($runName) } finally { $key.Dispose() }
 }
 
 function Assert-ConfigAndVersion {
