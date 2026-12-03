@@ -15,6 +15,12 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 5 && args[0] == "--update-helper-fixture")
+        {
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") return 1;
+            BridgeTray.UpdateInstaller.Queue(new(args[1], args[2]), args[3], args[4], "Test update", "The CI updater fixture failed.");
+            return 0;
+        }
         if (args.SequenceEqual(["--runtime-layout-tests"], StringComparer.OrdinalIgnoreCase))
         {
             var processFailures = new List<string>();
@@ -22,6 +28,8 @@ internal static class Program
             AssertCliOutputIsBomFree(processFailures);
             AssertUiLanguagePreference(processFailures);
             AssertLocalizedTrayControls(processFailures);
+            AssertTrayUpdateWorkflowAsync(processFailures).GetAwaiter().GetResult();
+            AssertReleaseIcons(processFailures);
             if (processFailures.Count != 0)
             {
                 Console.Error.WriteLine(string.Join(Environment.NewLine, processFailures));
@@ -151,6 +159,9 @@ internal static class Program
             var status = Create(assembly, "BridgeTray.TrayStatusSnapshot", true, true, 1, true, 1, 1);
             type.GetMethod("UpdateStatus")!.Invoke(form, [status]);
             var language = menu.Items.OfType<ToolStripMenuItem>().Single(x => x.Text?.Contains("Language") == true);
+            if (!ReferenceEquals(icon.ContextMenuStrip, menu) || (!SystemInformation.HighContrast &&
+                (menu.Renderer.GetType().Name != "FluentMenuRenderer" || language.DropDown.Renderer.GetType() != menu.Renderer.GetType())))
+                failures.Add("The main menu and submenu should share the Fluent renderer and stay attached to the native NotifyIcon.");
             language.DropDownItems.OfType<ToolStripMenuItem>().Single(x => x.Text == "Русский").PerformClick();
             if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Бридж: работает (1)") ||
                 !menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Открыть окно") ||
@@ -164,6 +175,12 @@ internal static class Program
             if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Bridge: running (1)") ||
                 !Descendants(form).OfType<Button>().Any(x => x.Text == "Stop bridge"))
                 failures.Add("English locale did not restore the live tray menu and form buttons.");
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+            {
+                typeof(NotifyIcon).GetMethod("OnDoubleClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(icon, [EventArgs.Empty]);
+                if (!form.Visible) failures.Add("The native tray double-click no longer opens the form.");
+                form.Hide();
+            }
         }
         finally
         {
@@ -173,6 +190,66 @@ internal static class Program
 
         static IEnumerable<Control> Descendants(Control control) => control.Controls.Cast<Control>()
             .SelectMany(child => Descendants(child).Prepend(child));
+    }
+
+    private static async Task AssertTrayUpdateWorkflowAsync(List<string> failures)
+    {
+        var checkedCount = 0;
+        var downloads = new List<string>();
+        var advertised = "1.1.6";
+        var verifiable = true;
+        var sha = new string('a', 64);
+        Task<BridgeTray.UpdateCheck> Check()
+        {
+            checkedCount++;
+            return Task.FromResult(new BridgeTray.UpdateCheck("1.1.5", new(advertised, "release-page", verifiable ? new(1024, sha) : null)));
+        }
+        Task<BridgeTray.InstallerDownload> Download(string version)
+        {
+            downloads.Add(version);
+            return Task.FromResult(new BridgeTray.InstallerDownload("setup-fixture.exe"));
+        }
+        var updates = new BridgeTray.TrayUpdates(Check, Download);
+        await updates.CheckAsync();
+        if (updates.Available?.Version != "1.1.6" || downloads.Count != 0)
+            failures.Add("Startup should only check and retain the version for the tray badge.");
+        advertised = "1.1.7";
+        var approved = "";
+        await updates.PrepareAsync(result =>
+        {
+            approved = result.Release!.Version;
+            return false;
+        });
+        if (approved != "1.1.7" || downloads.Count != 0)
+            failures.Add("Clicking update should refresh the catalog before asking, and cancel must not download.");
+        var prepared = await updates.PrepareAsync(_ => true);
+        verifiable = false;
+        var unverified = await updates.PrepareAsync(_ => true);
+        if (checkedCount != 4 || !downloads.SequenceEqual(["1.1.7"]) || unverified is not null ||
+            prepared?.Sha256 != sha || prepared.Path != "setup-fixture.exe")
+            failures.Add("Approval should download only the freshly checked latest version.");
+    }
+
+    private static void AssertReleaseIcons(List<string> failures)
+    {
+        foreach (var file in new[] { "bridge-tray.ico", "bridge-update.ico" })
+        {
+            var bytes = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Assets", file));
+            var sizes = Enumerable.Range(0, BitConverter.ToUInt16(bytes, 4))
+                .Select(i => (int)bytes[6 + i * 16]).ToHashSet();
+            if (!new[] { 16, 20, 24, 32, 48, 0 }.All(sizes.Contains))
+                failures.Add($"The icon {file} is missing tray, DPI or Explorer sizes.");
+        }
+        using var normal = BridgeTray.TrayIconFactory.CreateIcon();
+        using var update = BridgeTray.TrayIconFactory.CreateUpdateIcon();
+        if (IconsMatch(normal, update)) failures.Add("The update badge must use a visibly distinct icon.");
+        foreach (var dpi in new[] { 96, 144, 192 })
+        {
+            var radius = BridgeTray.FluentTrayMenu.Scale(8, dpi);
+            using var path = BridgeTray.FluentTrayMenu.Rounded(new Rectangle(0, 0, 100, 80), radius);
+            if (path.IsVisible(0, 0) || !path.IsVisible(50, 1) || !path.IsVisible(50, 40))
+                failures.Add($"The Fluent menu geometry is incorrect at {dpi} DPI.");
+        }
     }
 
     private static int RunRuntimeLayoutTests()

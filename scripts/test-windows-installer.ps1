@@ -85,6 +85,42 @@ Move-Item -LiteralPath $current -Destination (Join-Path $install 'previous')
 Invoke-Setup -Executable $setup -Case recovery
 Assert-ConfigAndVersion
 
+# Exercise the tray's handoff helper: it must wait for its caller, verify the downloaded
+# file, let Setup replace the payload, and restart the tray using the installed path.
+$fixtureVersion = (Get-Content -Raw -LiteralPath (Join-Path $current 'package.json') | ConvertFrom-Json).version
+$fixtureDir = Join-Path $data "updates/bridge-$fixtureVersion-ci0001"
+$verifiedSetup = Join-Path $fixtureDir 'CodexTelegramBridge-Setup-win-x64.exe'
+$helperLog = Join-Path $data 'logs/update-install.log'
+New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
+Copy-Item -LiteralPath $setup -Destination $verifiedSetup
+$verifiedHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+'helper must replace this runtime' | Set-Content -LiteralPath $oldOnly -Encoding Ascii
+# Move the synthetic, non-working token out temporarily so the restarted tray never polls Telegram.
+$offlineConfig = Join-Path $data 'test-config-handoff.txt'
+Move-Item -LiteralPath $trialConfig -Destination $offlineConfig
+$helperTray = $null
+try {
+    dotnet run --project (Join-Path $PSScriptRoot '../BridgeTray.Tests') -- --update-helper-fixture $verifiedSetup $verifiedHash $current $data
+    if ($LASTEXITCODE -ne 0) { throw 'Could not queue the tray update fixture.' }
+    for ($i=0; $i -lt 80; $i++) {
+        $helperTray = Get-CimInstance Win32_Process -Filter "Name='BridgeTray.exe'" |
+            Where-Object ExecutablePath -eq $tray | Select-Object -First 1
+        if ($helperTray -and (Test-Path -LiteralPath $helperLog) -and !(Test-Path -LiteralPath $oldOnly)) { break }
+        Start-Sleep -Seconds 1
+    }
+    if (!$helperTray -or !(Test-Path -LiteralPath $helperLog) -or (Test-Path -LiteralPath $oldOnly)) {
+        if (Test-Path -LiteralPath $helperLog) { Get-Content -LiteralPath $helperLog -Tail 40 }
+        throw 'The update helper did not replace and restart the installed tray.'
+    }
+} finally {
+    if ($helperTray) {
+        Stop-Process -Id $helperTray.ProcessId -ErrorAction SilentlyContinue
+        Wait-Process -Id $helperTray.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+    }
+    Move-Item -LiteralPath $offlineConfig -Destination $trialConfig
+}
+Assert-ConfigAndVersion
+
 $uninstaller = Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File | Select-Object -First 1
 if (!$uninstaller) { throw 'The app cannot be removed through Windows Settings.' }
 Invoke-Setup -Executable $uninstaller.FullName -Case uninstall

@@ -7,6 +7,7 @@ $stage = (Resolve-Path -LiteralPath $StagePath).Path
 
 $required = @(
     'BridgeTray.exe', 'BridgeTray.runtimeconfig.json', 'hostfxr.dll',
+    'Assets/bridge-tray.ico', 'Assets/bridge-update.ico',
     'System.Windows.Forms.dll', 'installed-runtime.json', 'package.json',
     'runtime/node.exe', 'runtime/LICENSE.txt', 'dist/index.js',
     'scripts/setup-bridge.mjs', 'scripts/migrate-state.mjs',

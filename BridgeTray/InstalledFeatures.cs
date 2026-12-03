@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 
 namespace BridgeTray;
@@ -69,7 +70,9 @@ internal sealed class InstalledFeatures(string root, string dataDirectory)
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
         start.ArgumentList.Add(Path.Combine(root, script));
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
@@ -91,7 +94,7 @@ internal sealed class InstalledFeatures(string root, string dataDirectory)
 
 internal sealed record UpdateCheck(string Version, AvailableUpdate? Release);
 internal sealed record AvailableUpdate(string Version, string Page, VerifiedUpdateDownload? Download);
-internal sealed record VerifiedUpdateDownload(long Size);
+internal sealed record VerifiedUpdateDownload(long Size, string Sha256);
 internal sealed record InstallerDownload(string InstallerPath);
 internal sealed record VoicePackResult(bool Ok, string? Device, string? ModelPath, string? PythonPath, string? CudaDllDir, string? Error);
 internal sealed record VoiceSettings(bool Enabled, string Device, string? ModelPath, string? PythonPath, string? CudaDllDir);

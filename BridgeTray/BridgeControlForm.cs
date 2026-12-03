@@ -15,8 +15,12 @@ internal sealed class BridgeControlForm : Form
     private readonly ToolStripMenuItem _codexStatusItem = new() { Enabled = false };
     private readonly BridgeRuntimeManager _runtime;
     private readonly InstalledFeatures? _features;
+    private readonly TrayUpdates? _updates;
+    private readonly Icon _normalIcon = TrayIconFactory.CreateIcon();
+    private readonly Icon _updateIcon = TrayIconFactory.CreateUpdateIcon();
+    private ToolStripMenuItem? _updateItem;
     private readonly System.Windows.Forms.Timer _statusTimer;
-    private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 60_000 };
+    private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = (int)TimeSpan.FromHours(6).TotalMilliseconds };
     private bool _checkingUpdates;
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _trayMenu;
@@ -40,10 +44,11 @@ internal sealed class BridgeControlForm : Form
         _runtime = runtime;
         _language = new(runtime.DataDirectory, System.Globalization.CultureInfo.CurrentUICulture);
         _features = runtime.IsInstalled ? new(runtime.BridgeRoot, runtime.DataDirectory) : null;
+        _updates = _features is null ? null : new(_features.CheckAsync, _features.DownloadAsync);
         _codex = codex;
         _autostart = autostart;
 
-        Icon = TrayIconFactory.CreateIcon();
+        Icon = _normalIcon;
         Text = "Codex Telegram Bridge";
         ClientSize = new Size(530, 260);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -58,7 +63,7 @@ internal sealed class BridgeControlForm : Form
         _trayMenu = BuildTrayMenu();
         _trayIcon = new NotifyIcon
         {
-            Icon = TrayIconFactory.CreateIcon(),
+            Icon = _normalIcon,
             Text = "Codex Telegram Bridge",
             Visible = true,
             ContextMenuStrip = _trayMenu
@@ -68,11 +73,7 @@ internal sealed class BridgeControlForm : Form
 
         _statusTimer = new System.Windows.Forms.Timer { Interval = 5000 };
         _statusTimer.Tick += async (_, _) => await SynchronizeAndRefreshStatusSafeAsync();
-        _updateTimer.Tick += async (_, _) =>
-        {
-            _updateTimer.Interval = (int)TimeSpan.FromHours(6).TotalMilliseconds;
-            await CheckForUpdatesAsync(false);
-        };
+        _updateTimer.Tick += async (_, _) => await CheckForUpdatesAsync(false);
 
         Shown += async (_, _) => await OnShownAsync();
         FormClosing += OnFormClosing;
@@ -105,8 +106,7 @@ internal sealed class BridgeControlForm : Form
             ? T($"Codex: running ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})", $"Codex: работает ({snapshot.CodexUiProcessCount}/{snapshot.CodexAppServerProcessCount})")
             : T("Codex: stopped", "Codex: остановлен");
         _toggleAutostartItem.Text = _toggleAutostartButton.Text;
-        _trayIcon.Text = snapshot.BridgeRunning ? T("Codex Telegram Bridge: running", "Codex Telegram Bridge: работает")
-            : T("Codex Telegram Bridge: stopped", "Codex Telegram Bridge: остановлен");
+        RefreshTrayTooltip();
     }
 
     private string T(string en, string ru) => _language.Text(en, ru);
@@ -137,6 +137,29 @@ internal sealed class BridgeControlForm : Form
             _codexStatusItem.Text = T("Codex: checking", "Codex: проверка");
             _toggleAutostartItem.Text = T("Autostart: checking", "Автозагрузка: проверка");
         }
+        RefreshUpdateIndicator();
+    }
+
+    private void RefreshTrayTooltip()
+    {
+        _trayIcon.Text = _updates?.Available is { } update
+            ? T($"Codex Telegram Bridge: {update.Version} available", $"Codex Telegram Bridge: доступна {update.Version}")
+            : _snapshot is null ? Text
+            : _snapshot.BridgeRunning ? T("Codex Telegram Bridge: running", "Codex Telegram Bridge: работает")
+            : T("Codex Telegram Bridge: stopped", "Codex Telegram Bridge: остановлен");
+    }
+
+    private void RefreshUpdateIndicator()
+    {
+        if (_updateItem is null || _exiting || IsDisposed) return;
+        var update = _updates?.Available;
+        _updateItem.Text = update is null ? T("Check for updates…", "Проверить обновления…")
+            : T($"Update to {update.Version}…", $"Обновить до {update.Version}…");
+        _updateItem.Tag = update is null ? null : "update-available";
+        _updateItem.Enabled = !_checkingUpdates;
+        var nextIcon = update is null ? _normalIcon : _updateIcon;
+        if (!ReferenceEquals(_trayIcon.Icon, nextIcon)) _trayIcon.Icon = nextIcon;
+        RefreshTrayTooltip();
     }
 
     private void SelectLanguage(string mode)
@@ -214,7 +237,9 @@ internal sealed class BridgeControlForm : Form
             menu.Items.Add(new ToolStripSeparator());
             Add(menu.Items, "Configure Telegram…", "Настроить Telegram…", async (_, _) => await RunActionAsync(ConfigureTelegramAsync));
             Add(menu.Items, "Voice recognition…", "Распознавание речи…", async (_, _) => await RunActionAsync(ConfigureVoiceAsync));
-            Add(menu.Items, "Check for updates…", "Проверить обновления…", async (_, _) => await CheckForUpdatesAsync(true));
+            _updateItem = new ToolStripMenuItem();
+            _updateItem.Click += async (_, _) => await CheckForUpdatesAsync(true);
+            menu.Items.Add(_updateItem);
             if (File.Exists(_features.SkillFile))
             {
                 var skill = new ToolStripMenuItem();
@@ -242,6 +267,7 @@ internal sealed class BridgeControlForm : Form
         }
         menu.Items.Add(languages);
         Add(menu.Items, "Exit", "Выйти", async (_, _) => await ExitAsync());
+        FluentTrayMenu.Apply(menu);
         return menu;
     }
 
@@ -302,6 +328,7 @@ internal sealed class BridgeControlForm : Form
     private async Task OnShownAsync()
     {
         Hide();
+        _ = CheckForUpdatesAsync(false);
 
         try
         {
@@ -342,13 +369,15 @@ internal sealed class BridgeControlForm : Form
     {
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _normalIcon.Dispose();
+        _updateIcon.Dispose();
         _trayMenu.Dispose();
         _statusTimer.Dispose();
         _updateTimer.Dispose();
         _runtime.Dispose();
     }
 
-    private async Task ExitAsync()
+    private async Task ExitAsync(PreparedUpdate? update = null)
     {
         if (_exiting)
         {
@@ -358,6 +387,7 @@ internal sealed class BridgeControlForm : Form
         _statusTimer.Stop();
         _updateTimer.Stop();
         SetButtonsEnabled(false);
+        var restartBridge = update is not null && _snapshot?.BridgeRunning == true;
         try
         {
             // Let startup or an explicit command finish before stopping its process.
@@ -366,6 +396,10 @@ internal sealed class BridgeControlForm : Form
                 await Task.Delay(50);
             }
             await StopBridgeAsync();
+            if (update is not null)
+                UpdateInstaller.Queue(update, _runtime.BridgeRoot, _runtime.DataDirectory, Text,
+                    T("The update could not be installed. The tray will restart if its previous version is available.",
+                      "Не удалось установить обновление. Трей перезапустится, если предыдущая версия доступна."));
             _allowClose = true;
             Close();
         }
@@ -376,6 +410,7 @@ internal sealed class BridgeControlForm : Form
             SetButtonsEnabled(true);
             _statusTimer.Start();
             if (_features is not null) _updateTimer.Start();
+            if (restartBridge) await RunActionAsync(StartBridgeAsync);
             ReportError(error);
         }
     }
@@ -447,50 +482,54 @@ internal sealed class BridgeControlForm : Form
 
     private async Task CheckForUpdatesAsync(bool interactive)
     {
-        if (_features is null || _checkingUpdates || _exiting) return;
+        if (_updates is null || _checkingUpdates || _exiting) return;
         _checkingUpdates = true;
         try
         {
-            var result = await _features.CheckAsync();
-            if (_exiting || IsDisposed) return;
-            if (result.Release is not { } release)
-            {
-                if (interactive) MessageBox.Show(T($"Installed version: {result.Version}. No newer stable release was found.",
-                    $"Установлена версия {result.Version}. Более свежего стабильного выпуска нет."), Text);
-                return;
-            }
+            RefreshUpdateIndicator();
             if (!interactive)
             {
-                _trayIcon.ShowBalloonTip(5000, Text, T($"Version {release.Version} is available. Right-click and choose Check for updates.",
-                    $"Доступна версия {release.Version}. В меню трея выберите «Проверить обновления»."), ToolTipIcon.Info);
+                await _updates.CheckAsync();
                 return;
             }
-            if (release.Download is null)
-            {
-                if (MessageBox.Show(T($"Version {release.Version} is available, but no verifiable installer was found. Open its release notes?",
-                    $"Доступна версия {release.Version}, но проверить её установщик не удалось. Открыть страницу выпуска?"), Text,
-                    MessageBoxButtons.YesNo) == DialogResult.Yes)
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(release.Page) { UseShellExecute = true });
-                return;
-            }
-            var size = (release.Download.Size / (1024.0 * 1024)).ToString("0");
-            if (MessageBox.Show(T($"Version {release.Version} is available ({size} MiB). Download the installer? It will not run automatically.",
-                $"Доступна версия {release.Version} ({size} МиБ). Скачать установщик? Он не запустится автоматически."), Text,
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            var download = await _features.DownloadAsync(release.Version);
-            if (_exiting || IsDisposed) return;
-            if (MessageBox.Show(T("Installer downloaded and verified against the release checksum. To install, exit the tray, then run the installer yourself. Open its folder now?",
-                "Установщик скачан, контрольная сумма совпала. Чтобы обновиться, выйдите из трея и запустите установщик вручную. Открыть его папку?"),
-                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.GetDirectoryName(download.InstallerPath)!) { UseShellExecute = true });
+            var prepared = await _updates.PrepareAsync(ConfirmUpdate);
+            if (prepared is not null && !_exiting && !IsDisposed) await ExitAsync(prepared);
         }
         catch (Exception error)
         {
             if (interactive && !_exiting && !IsDisposed)
-                MessageBox.Show(WithDetail(T("Could not check for updates.", "Не удалось проверить обновления."), error.Message), Text,
+                MessageBox.Show(WithDetail(T("Could not update the bridge.", "Не удалось обновить бридж."), error.Message), Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
-        finally { _checkingUpdates = false; }
+        finally
+        {
+            _checkingUpdates = false;
+            RefreshUpdateIndicator();
+        }
+    }
+
+    private bool ConfirmUpdate(UpdateCheck result)
+    {
+        if (_exiting || IsDisposed) return false;
+        RefreshUpdateIndicator();
+        if (result.Release is not { } release)
+        {
+            MessageBox.Show(T($"Installed version: {result.Version}. No newer stable release was found.",
+                $"Установлена версия {result.Version}. Более свежего стабильного выпуска нет."), Text);
+            return false;
+        }
+        if (release.Download is not { } download)
+        {
+            if (MessageBox.Show(T($"Version {release.Version} is available, but no verifiable installer was found. Open its release notes?",
+                $"Доступна версия {release.Version}, но проверить её установщик не удалось. Открыть страницу выпуска?"), Text,
+                MessageBoxButtons.YesNo) == DialogResult.Yes)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(release.Page) { UseShellExecute = true });
+            return false;
+        }
+        var size = (download.Size / (1024.0 * 1024)).ToString("0");
+        return MessageBox.Show(T($"Download and install version {release.Version} ({size} MiB)? The tray will restart. Codex will stay open.",
+            $"Скачать и установить версию {release.Version} ({size} МиБ)? Трей перезапустится. Codex останется открыт."), Text,
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
     }
 
     private async Task SynchronizeAndRefreshStatusAsync()
