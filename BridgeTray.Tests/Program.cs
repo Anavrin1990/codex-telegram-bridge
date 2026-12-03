@@ -29,6 +29,7 @@ internal static class Program
             AssertUiLanguagePreference(processFailures);
             AssertLocalizedTrayControls(processFailures);
             AssertTrayUpdateWorkflowAsync(processFailures).GetAwaiter().GetResult();
+            AssertUpdateTrayTooltip(processFailures);
             AssertReleaseIcons(processFailures);
             if (processFailures.Count != 0)
             {
@@ -230,6 +231,22 @@ internal static class Program
         if (checkedCount != 5 || !downloads.SequenceEqual(["1.1.7"]) || unverified is not null ||
             prepared?.Sha256 != sha || prepared.Path != "setup-fixture.exe" || prepared.Version != "1.1.7")
             failures.Add("Explicit Update should download only the freshly checked latest version.");
+    }
+
+    private static void AssertUpdateTrayTooltip(List<string> failures)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bridge-tooltip-" + Guid.NewGuid().ToString("N"));
+        foreach (var (locale, ready, downloading) in new[]
+        {
+            ("en-US", "Codex Telegram Bridge: 1.1.8 available", "Codex Telegram Bridge: downloading 1.1.8"),
+            ("ru-RU", "Codex Telegram Bridge: доступна 1.1.8", "Codex Telegram Bridge: скачивание 1.1.8")
+        })
+        {
+            var language = new BridgeTray.UiLanguage(root, System.Globalization.CultureInfo.GetCultureInfo(locale));
+            if (BridgeTray.TrayUpdates.Tooltip(language, "1.1.8", false) != ready ||
+                BridgeTray.TrayUpdates.Tooltip(language, "1.1.8", true) != downloading)
+                failures.Add($"The {locale} tray tooltip did not reflect the download state.");
+        }
     }
 
     private static void AssertReleaseIcons(List<string> failures)

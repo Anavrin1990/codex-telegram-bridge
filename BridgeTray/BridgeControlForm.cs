@@ -144,7 +144,7 @@ internal sealed class BridgeControlForm : Form
     private void RefreshTrayTooltip()
     {
         _trayIcon.Text = _updates?.Available is { } update
-            ? T($"Codex Telegram Bridge: {update.Version} available", $"Codex Telegram Bridge: доступна {update.Version}")
+            ? TrayUpdates.Tooltip(_language, update.Version, _installingUpdate)
             : _snapshot is null ? Text
             : _snapshot.BridgeRunning ? T("Codex Telegram Bridge: running", "Codex Telegram Bridge: работает")
             : T("Codex Telegram Bridge: stopped", "Codex Telegram Bridge: остановлен");

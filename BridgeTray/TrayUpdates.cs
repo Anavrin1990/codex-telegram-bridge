@@ -4,6 +4,10 @@ internal sealed class TrayUpdates(Func<Task<UpdateCheck>> check, Func<string, Ta
 {
     public AvailableUpdate? Available { get; private set; }
 
+    internal static string Tooltip(UiLanguage language, string version, bool downloading) => downloading
+        ? language.Text($"Codex Telegram Bridge: downloading {version}", $"Codex Telegram Bridge: скачивание {version}")
+        : language.Text($"Codex Telegram Bridge: {version} available", $"Codex Telegram Bridge: доступна {version}");
+
     public async Task<UpdateCheck> CheckAsync()
     {
         var result = await check();
