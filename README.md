@@ -39,7 +39,7 @@ Nothing here is a hosted SaaS. Your machine is the server.
 - Codex-to-Telegram reply mirroring
 - Recents and favorites
 - Russian and English in the Windows tray, installer, and Telegram bot
-- Update checks at tray startup and a visible badge; download and installation require confirmation
+- Update checks at tray startup and a visible badge; the Update command downloads, installs, and removes its verified Setup file
 - Usage screen for current local 5-hour and weekly Codex windows
 - File, photo, and voice uploads into the selected project
 - Optional local voice transcription with faster-whisper on CPU or NVIDIA; see the [voice guide](docs/voice-pack.en.md)

@@ -83,7 +83,7 @@ try {
 
 ## Update and recover
 
-The tray checks for a newer stable release at startup and periodically while running. When it finds one, an amber dot appears on the icon. Right-click and choose **Update to…**. The tray checks again and asks you to confirm the latest version it found. Only after confirmation does it download the installer, verify its SHA-256, and install the update. The bridge and tray restart; Codex Desktop remains open.
+The tray checks for a newer stable release at startup and periodically while running. When it finds one, an amber dot appears on the icon. Right-click and choose **Update to…**. This action checks again, downloads and verifies Setup using SHA-256, installs the newest stable release, removes the downloaded installer, and restarts the tray and bridge. Codex Desktop stays open. Detecting an update alone never downloads or installs it.
 
 If you are upgrading from version 1.1.5 or earlier, the old tray only downloads Setup. Exit the old tray and run the verified installer manually if prompted.
 
@@ -94,7 +94,7 @@ Agents can use the same checker and downloader. The first command is read-only; 
 ```powershell
 $tray = Join-Path $install 'BridgeTray.exe'
 & $tray --check-updates
-& $tray --download-update '1.1.6'  # example: use the version the owner approved
+& $tray --download-update '1.1.7'  # example: use the version the owner approved
 ```
 
 Autostart is available from the tray menu and control window, or via `--autostart-on` / `--autostart-off`. `--status-json` reports its state.

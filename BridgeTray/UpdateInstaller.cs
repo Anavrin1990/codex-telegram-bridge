@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace BridgeTray;
 
@@ -14,14 +15,19 @@ internal static class UpdateInstaller
         var setupPath = Path.GetFullPath(prepared.Path);
         var downloads = Path.Combine(Path.GetFullPath(data), "updates");
         var relative = Path.GetRelativePath(downloads, setupPath).Split(Path.DirectorySeparatorChar);
-        if (relative.Length != 2 || !relative[0].StartsWith("bridge-", StringComparison.Ordinal)
+        if (!Regex.IsMatch(prepared.Version, @"\A[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}\z")
+            || relative.Length != 2 || !Regex.IsMatch(relative[0], @"\Abridge-" + Regex.Escape(prepared.Version) + "-[A-Za-z0-9]{6}\\z")
             || relative[1] != SetupName || !File.Exists(setupPath)
             || prepared.Sha256 is not { Length: 64 } digest || !digest.All(Uri.IsHexDigit))
             throw new InvalidOperationException("The downloaded installer could not be verified.");
+        if (new[] { downloads, Path.GetDirectoryName(setupPath)!, setupPath }
+            .Any(entry => File.GetAttributes(entry).HasFlag(FileAttributes.ReparsePoint)))
+            throw new InvalidOperationException("The installer location cannot contain links.");
 
         var args = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new
         {
             Setup = setupPath, Sha256 = digest,
+            Version = prepared.Version,
             Tray = Path.Combine(Path.GetFullPath(root), "BridgeTray.exe"),
             Log = Path.Combine(Path.GetFullPath(data), "logs", "update-install.log"),
             Parent = tray.Id, Start = tray.StartTime.ToUniversalTime().Ticks.ToString(),
@@ -49,6 +55,7 @@ internal static class UpdateInstaller
         $ErrorActionPreference = 'Stop'
         $exited = $false
         $failure = $null
+        $removeDownload = $false
         $helperLog = [IO.Path]::Combine([IO.Path]::GetDirectoryName($data.Log), 'update-helper.log')
         function Trace([string]$message) {
             try { [IO.File]::AppendAllText($helperLog, $message + [Environment]::NewLine) } catch { }
@@ -77,14 +84,28 @@ internal static class UpdateInstaller
                 Trace 'The installer digest matches. Starting Setup.'
                 $logArgument = '/LOG="' + $data.Log + '"'
                 $setup = Start-Process -FilePath $data.Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',$logArgument -PassThru
+                $setup.WaitForExit()
+                $removeDownload = $true
+                if ($setup.ExitCode -ne 0) { throw "Setup exit code: $($setup.ExitCode)." }
             } finally { $stream.Dispose() }
-            $setup.WaitForExit()
-            if ($setup.ExitCode -ne 0) { throw "Setup exit code: $($setup.ExitCode)." }
+            $package = [IO.Path]::Combine([IO.Path]::GetDirectoryName($data.Tray), 'package.json')
+            $installed = [IO.File]::ReadAllText($package) | ConvertFrom-Json
+            if ($installed.version -ne $data.Version) { throw 'Setup did not install the expected version.' }
             Trace 'Setup completed.'
         } catch {
             $failure = $_.Exception.Message
             Trace $failure
         } finally {
+            if ($removeDownload) {
+                try {
+                    [IO.File]::Delete($data.Setup)
+                    $downloadFolder = [IO.Path]::GetDirectoryName($data.Setup)
+                    if ([IO.Directory]::GetFileSystemEntries($downloadFolder).Length -eq 0) {
+                        [IO.Directory]::Delete($downloadFolder)
+                    }
+                    Trace 'Verified installer removed.'
+                } catch { Trace 'Downloaded installer cleanup will be retried by the tray.' }
+            }
             if ($exited -and (Test-Path -LiteralPath $data.Tray -PathType Leaf)) {
                 try {
                     Start-Process -FilePath $data.Tray -WorkingDirectory (Split-Path -LiteralPath $data.Tray) -WindowStyle Hidden

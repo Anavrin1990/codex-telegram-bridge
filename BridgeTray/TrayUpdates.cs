@@ -11,15 +11,15 @@ internal sealed class TrayUpdates(Func<Task<UpdateCheck>> check, Func<string, Ta
         return result;
     }
 
-    public async Task<PreparedUpdate?> PrepareAsync(Func<UpdateCheck, bool> approve)
+    public async Task<PreparedUpdate?> PrepareAsync(bool installRequested, Func<UpdateCheck, bool> onChecked)
     {
         var result = await CheckAsync();
-        if (!approve(result) || result.Release is not { Download: { } verified } release)
+        if (!onChecked(result) || !installRequested || result.Release is not { Download: { } verified } release)
             return null;
 
         var installer = await download(release.Version);
-        return new(installer.InstallerPath, verified.Sha256);
+        return new(release.Version, installer.InstallerPath, verified.Sha256);
     }
 }
 
-internal sealed record PreparedUpdate(string Path, string Sha256);
+internal sealed record PreparedUpdate(string Version, string Path, string Sha256);

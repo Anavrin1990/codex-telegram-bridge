@@ -87,20 +87,25 @@ Assert-ConfigAndVersion
 
 # Exercise the tray's handoff helper: it must wait for its caller, verify the downloaded
 # file, let Setup replace the payload, and restart the tray using the installed path.
-$fixtureVersion = (Get-Content -Raw -LiteralPath (Join-Path $current 'package.json') | ConvertFrom-Json).version
+$packagePath = Join-Path $current 'package.json'
+$fixturePackage = Get-Content -Raw -LiteralPath $packagePath | ConvertFrom-Json
+$fixtureVersion = $fixturePackage.version
 $fixtureDir = Join-Path $data "updates/bridge-$fixtureVersion-ci0001"
 $verifiedSetup = Join-Path $fixtureDir 'CodexTelegramBridge-Setup-win-x64.exe'
 $helperLog = Join-Path $data 'logs/update-install.log'
+$trace = Join-Path $data 'logs/update-helper.log'
 New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
 Copy-Item -LiteralPath $setup -Destination $verifiedSetup
 $verifiedHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
 'helper must replace this runtime' | Set-Content -LiteralPath $oldOnly -Encoding Ascii
+$fixturePackage.version = '0.0.0'
+$fixturePackage | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $packagePath -Encoding utf8
 # Move the synthetic, non-working token out temporarily so the restarted tray never polls Telegram.
 $offlineConfig = Join-Path $data 'test-config-handoff.txt'
 Move-Item -LiteralPath $trialConfig -Destination $offlineConfig
 $helperTray = $null
 try {
-    dotnet run --project (Join-Path $PSScriptRoot '../BridgeTray.Tests') -- --update-helper-fixture $verifiedSetup $verifiedHash $current $data
+    dotnet run --project (Join-Path $PSScriptRoot '../BridgeTray.Tests') -- --update-helper-fixture $verifiedSetup $verifiedHash $current $data $fixtureVersion
     if ($LASTEXITCODE -ne 0) { throw 'Could not queue the tray update fixture.' }
     for ($i=0; $i -lt 80; $i++) {
         $helperTray = Get-CimInstance Win32_Process -Filter "Name='BridgeTray.exe'" |
@@ -110,9 +115,15 @@ try {
     }
     if (!$helperTray -or !(Test-Path -LiteralPath $helperLog) -or (Test-Path -LiteralPath $oldOnly)) {
         if (Test-Path -LiteralPath $helperLog) { Get-Content -LiteralPath $helperLog -Tail 40 }
-        $trace = Join-Path $data 'logs/update-helper.log'
         if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace -Tail 20 }
         throw 'The update helper did not replace and restart the installed tray.'
+    }
+    if ((Test-Path -LiteralPath $fixtureDir) -or
+        !(Select-String -LiteralPath $trace -SimpleMatch 'Verified installer removed.' -Quiet)) {
+        throw 'The helper did not directly remove its verified installer before restarting the tray.'
+    }
+    if ((Get-Content -Raw -LiteralPath $packagePath | ConvertFrom-Json).version -ne $fixtureVersion) {
+        throw 'The helper did not replace the previous runtime version.'
     }
 } finally {
     if ($helperTray) {

@@ -22,6 +22,7 @@ internal sealed class BridgeControlForm : Form
     private readonly System.Windows.Forms.Timer _statusTimer;
     private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = (int)TimeSpan.FromHours(6).TotalMilliseconds };
     private bool _checkingUpdates;
+    private bool _installingUpdate;
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _trayMenu;
     private readonly ToolStripMenuItem _toggleAutostartItem = new();
@@ -154,6 +155,7 @@ internal sealed class BridgeControlForm : Form
         if (_updateItem is null || _exiting || IsDisposed) return;
         var update = _updates?.Available;
         _updateItem.Text = update is null ? T("Check for updates…", "Проверить обновления…")
+            : _installingUpdate ? T($"Downloading {update.Version}…", $"Скачивание {update.Version}…")
             : T($"Update to {update.Version}…", $"Обновить до {update.Version}…");
         _updateItem.Tag = update is null ? null : "update-available";
         _updateItem.Enabled = !_checkingUpdates;
@@ -483,6 +485,8 @@ internal sealed class BridgeControlForm : Form
     private async Task CheckForUpdatesAsync(bool interactive)
     {
         if (_updates is null || _checkingUpdates || _exiting) return;
+        // The displayed "Update to…" action is consent. A mere check never installs.
+        var installRequested = interactive && _updates.Available is not null;
         _checkingUpdates = true;
         try
         {
@@ -492,7 +496,7 @@ internal sealed class BridgeControlForm : Form
                 await _updates.CheckAsync();
                 return;
             }
-            var prepared = await _updates.PrepareAsync(ConfirmUpdate);
+            var prepared = await _updates.PrepareAsync(installRequested, result => HandleUpdateCheck(result, installRequested));
             if (prepared is not null && !_exiting && !IsDisposed) await ExitAsync(prepared);
         }
         catch (Exception error)
@@ -504,11 +508,12 @@ internal sealed class BridgeControlForm : Form
         finally
         {
             _checkingUpdates = false;
+            _installingUpdate = false;
             RefreshUpdateIndicator();
         }
     }
 
-    private bool ConfirmUpdate(UpdateCheck result)
+    private bool HandleUpdateCheck(UpdateCheck result, bool installRequested)
     {
         if (_exiting || IsDisposed) return false;
         RefreshUpdateIndicator();
@@ -518,7 +523,7 @@ internal sealed class BridgeControlForm : Form
                 $"Установлена версия {result.Version}. Более свежего стабильного выпуска нет."), Text);
             return false;
         }
-        if (release.Download is not { } download)
+        if (release.Download is null)
         {
             if (MessageBox.Show(T($"Version {release.Version} is available, but no verifiable installer was found. Open its release notes?",
                 $"Доступна версия {release.Version}, но проверить её установщик не удалось. Открыть страницу выпуска?"), Text,
@@ -526,10 +531,15 @@ internal sealed class BridgeControlForm : Form
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(release.Page) { UseShellExecute = true });
             return false;
         }
-        var size = (download.Size / (1024.0 * 1024)).ToString("0");
-        return MessageBox.Show(T($"Download and install version {release.Version} ({size} MiB)? The tray will restart. Codex will stay open.",
-            $"Скачать и установить версию {release.Version} ({size} МиБ)? Трей перезапустится. Codex останется открыт."), Text,
-            MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        if (!installRequested)
+        {
+            MessageBox.Show(T($"Version {release.Version} is available. Choose Update to {release.Version} in the tray menu to install it.",
+                $"Доступна версия {release.Version}. Для установки выберите «Обновить до {release.Version}» в меню трея."), Text);
+            return false;
+        }
+        _installingUpdate = true;
+        RefreshUpdateIndicator();
+        return true;
     }
 
     private async Task SynchronizeAndRefreshStatusAsync()

@@ -15,10 +15,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length == 5 && args[0] == "--update-helper-fixture")
+        if (args.Length == 6 && args[0] == "--update-helper-fixture")
         {
             if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") return 1;
-            BridgeTray.UpdateInstaller.Queue(new(args[1], args[2]), args[3], args[4], "Test update", "The CI updater fixture failed.");
+            BridgeTray.UpdateInstaller.Queue(new(args[5], args[1], args[2]), args[3], args[4], "Test update", "The CI updater fixture failed.");
             return 0;
         }
         if (args.SequenceEqual(["--runtime-layout-tests"], StringComparer.OrdinalIgnoreCase))
@@ -214,20 +214,22 @@ internal static class Program
         if (updates.Available?.Version != "1.1.6" || downloads.Count != 0)
             failures.Add("Startup should only check and retain the version for the tray badge.");
         advertised = "1.1.7";
+        await updates.PrepareAsync(false, _ => true);
+        if (downloads.Count != 0) failures.Add("Checking the catalog started an unapproved download.");
         var approved = "";
-        await updates.PrepareAsync(result =>
+        await updates.PrepareAsync(true, result =>
         {
             approved = result.Release!.Version;
             return false;
         });
         if (approved != "1.1.7" || downloads.Count != 0)
-            failures.Add("Clicking update should refresh the catalog before asking, and cancel must not download.");
-        var prepared = await updates.PrepareAsync(_ => true);
+            failures.Add("Clicking update should refresh the catalog first and not download if its tray is closing.");
+        var prepared = await updates.PrepareAsync(true, _ => true);
         verifiable = false;
-        var unverified = await updates.PrepareAsync(_ => true);
-        if (checkedCount != 4 || !downloads.SequenceEqual(["1.1.7"]) || unverified is not null ||
-            prepared?.Sha256 != sha || prepared.Path != "setup-fixture.exe")
-            failures.Add("Approval should download only the freshly checked latest version.");
+        var unverified = await updates.PrepareAsync(true, _ => true);
+        if (checkedCount != 5 || !downloads.SequenceEqual(["1.1.7"]) || unverified is not null ||
+            prepared?.Sha256 != sha || prepared.Path != "setup-fixture.exe" || prepared.Version != "1.1.7")
+            failures.Add("Explicit Update should download only the freshly checked latest version.");
     }
 
     private static void AssertReleaseIcons(List<string> failures)
