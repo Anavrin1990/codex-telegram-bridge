@@ -123,6 +123,18 @@ try {
 }
 Assert-ConfigAndVersion
 
+# A just-restarted tray can still have its short startup update check or cleanup
+# running in bundled Node. The uninstaller deliberately blocks all running
+# payload processes. Wait for those read-only jobs to finish before testing it.
+$bundledNode = Join-Path $current 'runtime/node.exe'
+for ($i=0; $i -lt 35; $i++) {
+    $runningNode = Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+        Where-Object ExecutablePath -eq $bundledNode | Select-Object -First 1
+    if (!$runningNode) { break }
+    Start-Sleep -Seconds 1
+}
+if ($runningNode) { throw 'The bundled startup check did not finish before uninstall.' }
+
 $uninstaller = Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File | Select-Object -First 1
 if (!$uninstaller) { throw 'The app cannot be removed through Windows Settings.' }
 Invoke-Setup -Executable $uninstaller.FullName -Case uninstall

@@ -20,3 +20,5 @@ If piping tray 1.1.3 JSON to PowerShell reports an unexpected character at posit
 Use `BindingFlags.DeclaredOnly` when reflecting the tray's private `OnFormClosed()` helper in a fixture. WinForms also defines `OnFormClosed(FormClosedEventArgs)`; name-only reflection can throw `AmbiguousMatchException`.
 
 The tray starts Windows PowerShell for the update handoff. A PowerShell 7 parent can supply an incompatible `PSModulePath`, leaving `Get-FileHash` unavailable. Reset the child module path and hash the open file with .NET SHA-256. The handoff writes `logs/update-helper.log` separately from Inno Setup's log, so a failure before Setup starts is visible.
+
+On the disposable runner, after proving that the installed tray restarted, wait for its bundled Node startup check to exit before testing uninstall. Setup correctly refuses to alter an active payload even when the tray itself has already stopped.
