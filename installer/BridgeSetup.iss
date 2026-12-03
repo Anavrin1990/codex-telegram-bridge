@@ -60,6 +60,10 @@ english.ActivationRecover=Activation failed. Your old version is in the previous
 russian.ActivationRecover=Не удалось активировать новую версию. Старая сохранена в папке previous. Запустите установщик ещё раз, чтобы восстановить её.
 english.ActivationPreserved=Activation failed. The previous Bridge version and user data were preserved.
 russian.ActivationPreserved=Не удалось активировать новую версию. Предыдущая версия и данные пользователя сохранены.
+english.Activating=Activating the new Bridge files...
+russian.Activating=Заменяем файлы бриджа новой версией...
+english.Cleaning=Removing old files and finishing installation...
+russian.Cleaning=Удаляем старые файлы и завершаем установку...
 english.UnsafeUninstall=The installation folders are not safe to remove. No user data was changed.
 russian.UnsafeUninstall=Папки установки нельзя безопасно удалить. Данные пользователя не изменены.
 english.RemoveFailed=Bridge program files could not be removed. Quit Bridge and retry.
@@ -269,6 +273,11 @@ begin
       Log('Unable to set autostart. It can be enabled in the Bridge tray.');
 end;
 
+procedure InitializeWizard;
+begin
+  WizardForm.Caption := WizardForm.Caption + ' {#AppVersion}';
+end;
+
 procedure CurStepChanged(Step: TSetupStep);
 var
   ErrorText: String;
@@ -277,6 +286,9 @@ begin
   begin
     Log('Bridge Setup language: ' + ActiveLanguage);
     try
+      Log('Bridge Setup phase: activation');
+      WizardForm.StatusLabel.Caption := CustomMessage('Activating');
+      WizardForm.StatusLabel.Update;
       ActivatePayload;
     except
       ActivationFailed := True;
@@ -287,6 +299,12 @@ begin
   end;
   if Step = ssDone then
   begin
+    if not ActivationFailed then
+    begin
+      Log('Bridge Setup phase: cleanup');
+      WizardForm.StatusLabel.Caption := CustomMessage('Cleaning');
+      WizardForm.StatusLabel.Update;
+    end;
     if not DeleteProductTree('incoming') then
       Log('Could not remove the staging folder; the next setup will retry.');
     if not ActivationFailed then

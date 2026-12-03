@@ -18,7 +18,8 @@ internal static class Program
         if (args.Length == 6 && args[0] == "--update-helper-fixture")
         {
             if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") return 1;
-            BridgeTray.UpdateInstaller.Queue(new(args[5], args[1], args[2]), args[3], args[4], "Test update", "The CI updater fixture failed.");
+            var language = new BridgeTray.UiLanguage(args[4], System.Globalization.CultureInfo.GetCultureInfo("en-US"));
+            BridgeTray.UpdateInstaller.Queue(new(args[5], args[1], args[2]), args[3], args[4], language);
             return 0;
         }
         if (args.SequenceEqual(["--runtime-layout-tests"], StringComparer.OrdinalIgnoreCase))
@@ -30,6 +31,7 @@ internal static class Program
             AssertLocalizedTrayControls(processFailures);
             AssertTrayUpdateWorkflowAsync(processFailures).GetAwaiter().GetResult();
             AssertUpdateTrayTooltip(processFailures);
+            AssertUpdateProgressWindow(processFailures);
             AssertReleaseIcons(processFailures);
             if (processFailures.Count != 0)
             {
@@ -148,6 +150,8 @@ internal static class Program
     {
         var assembly = Assembly.Load("BridgeTray");
         var root = Path.Combine(Path.GetTempPath(), "bridge-localized-controls-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, "package.json"), """{"version":"1.2.3"}""");
         using var runtime = (IDisposable)Create(assembly, "BridgeTray.BridgeRuntimeManager", root, false);
         using var form = (Form)Create(assembly, "BridgeTray.BridgeControlForm", runtime,
             Create(assembly, "BridgeTray.CodexDesktopManager"), Create(assembly, "BridgeTray.AutostartManager"));
@@ -164,6 +168,9 @@ internal static class Program
                 (menu.Renderer.GetType().Name != "FluentMenuRenderer" || language.DropDown.Renderer.GetType() != menu.Renderer.GetType())))
                 failures.Add("The main menu and submenu should share the Fluent renderer and stay attached to the native NotifyIcon.");
             language.DropDownItems.OfType<ToolStripMenuItem>().Single(x => x.Text == "Русский").PerformClick();
+            if (menu.Items[0].Text != "Версия 1.2.3" ||
+                !Descendants(form).OfType<Label>().Any(x => x.Text == "1.2.3"))
+                failures.Add("The installed version must be visible in the Russian tray menu and form without a network check.");
             if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Бридж: работает (1)") ||
                 !menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Открыть окно") ||
                 !Descendants(form).OfType<Button>().Any(x => x.Text == "Остановить бридж"))
@@ -173,6 +180,8 @@ internal static class Program
                     failures.Add($"Localized button '{button.Text}' is clipped.");
 
             language.DropDownItems.OfType<ToolStripMenuItem>().Single(x => x.Text == "English").PerformClick();
+            if (menu.Items[0].Text != "Version 1.2.3")
+                failures.Add("Changing tray language must also relocalize the installed version.");
             if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Bridge: running (1)") ||
                 !Descendants(form).OfType<Button>().Any(x => x.Text == "Stop bridge"))
                 failures.Add("English locale did not restore the live tray menu and form buttons.");
@@ -246,6 +255,28 @@ internal static class Program
             if (BridgeTray.TrayUpdates.Tooltip(language, "1.1.8", false) != ready ||
                 BridgeTray.TrayUpdates.Tooltip(language, "1.1.8", true) != downloading)
                 failures.Add($"The {locale} tray tooltip did not reflect the download state.");
+        }
+    }
+
+    private static void AssertUpdateProgressWindow(List<string> failures)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bridge-progress-" + Guid.NewGuid().ToString("N"));
+        foreach (var (locale, checking, downloading, installing) in new[]
+        {
+            ("ru-RU", "Проверяем", "проверяем SHA-256", "Открываем установщик"),
+            ("en-US", "Checking", "verifying its SHA-256", "Opening the installer")
+        })
+        {
+            var language = new BridgeTray.UiLanguage(root, System.Globalization.CultureInfo.GetCultureInfo(locale));
+            using var progress = new BridgeTray.UpdateProgressForm(language, "1.1.8");
+            if (!progress.VersionLine.Contains("1.1.8") || !progress.StepLine.Contains(checking))
+                failures.Add($"The {locale} progress window did not identify the current version and initial phase.");
+            progress.Report(BridgeTray.UpdatePhase.Downloading, "1.1.9");
+            if (!progress.VersionLine.Contains("1.1.8 → 1.1.9") || !progress.StepLine.Contains(downloading))
+                failures.Add($"The {locale} progress window did not identify the target version and verification phase.");
+            progress.Report(BridgeTray.UpdatePhase.Installing, "1.1.9");
+            if (!progress.StepLine.Contains(installing))
+                failures.Add($"The {locale} progress window did not report the Setup handoff.");
         }
     }
 

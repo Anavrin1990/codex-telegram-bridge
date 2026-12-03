@@ -9,7 +9,7 @@ internal static class UpdateInstaller
 {
     private const string SetupName = "CodexTelegramBridge-Setup-win-x64.exe";
 
-    public static void Queue(PreparedUpdate prepared, string root, string data, string failureTitle, string failureMessage)
+    public static void Queue(PreparedUpdate prepared, string root, string data, UiLanguage language)
     {
         using var tray = Process.GetCurrentProcess();
         var setupPath = Path.GetFullPath(prepared.Path);
@@ -31,7 +31,14 @@ internal static class UpdateInstaller
             Tray = Path.Combine(Path.GetFullPath(root), "BridgeTray.exe"),
             Log = Path.Combine(Path.GetFullPath(data), "logs", "update-install.log"),
             Parent = tray.Id, Start = tray.StartTime.ToUniversalTime().Ticks.ToString(),
-            Title = failureTitle, Message = failureMessage
+            Language = language.Text("english", "russian"),
+            Title = language.Text("Codex Telegram Bridge update", "Обновление Codex Telegram Bridge"),
+            Failure = language.Text("The update could not be installed. See update-helper.log in the bridge logs.",
+                "Не удалось установить обновление. Подробности в update-helper.log, в журнале бриджа."),
+            Success = language.Text($"Version {prepared.Version} installed. The tray is restarting; Codex stays open.",
+                $"Установлена версия {prepared.Version}. Трей перезапускается, Codex остаётся открыт."),
+            Cleaned = language.Text("The downloaded installer was deleted.", "Скачанный установщик удалён."),
+            CleanupPending = language.Text("The tray will retry removing the downloaded installer.", "Трей попробует удалить скачанный установщик при запуске.")
         }));
         var script = "$data = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + args + "')) | ConvertFrom-Json\n" + ApplyScript;
         var start = new ProcessStartInfo
@@ -56,6 +63,7 @@ internal static class UpdateInstaller
         $exited = $false
         $failure = $null
         $removeDownload = $false
+        $downloadRemoved = $false
         $helperLog = [IO.Path]::Combine([IO.Path]::GetDirectoryName($data.Log), 'update-helper.log')
         function Trace([string]$message) {
             try { [IO.File]::AppendAllText($helperLog, $message + [Environment]::NewLine) } catch { }
@@ -81,9 +89,10 @@ internal static class UpdateInstaller
                 if ($digest -ne $data.Sha256) {
                     throw 'Setup digest changed.'
                 }
-                Trace 'The installer digest matches. Starting Setup.'
+                Trace 'The installer digest matches. Starting visible Setup.'
                 $logArgument = '/LOG="' + $data.Log + '"'
-                $setup = Start-Process -FilePath $data.Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',$logArgument -PassThru
+                $languageArgument = '/LANG=' + $data.Language
+                $setup = Start-Process -FilePath $data.Setup -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',$languageArgument,$logArgument -WindowStyle Normal -PassThru
                 $setup.WaitForExit()
                 $removeDownload = $true
                 if ($setup.ExitCode -ne 0) { throw "Setup exit code: $($setup.ExitCode)." }
@@ -103,6 +112,7 @@ internal static class UpdateInstaller
                     if ([IO.Directory]::GetFileSystemEntries($downloadFolder).Length -eq 0) {
                         [IO.Directory]::Delete($downloadFolder)
                     }
+                    $downloadRemoved = $true
                     Trace 'Verified installer removed.'
                 } catch { Trace 'Downloaded installer cleanup will be retried by the tray.' }
             }
@@ -116,9 +126,14 @@ internal static class UpdateInstaller
                 }
             }
         }
-        if ($failure -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') {
+        if ([Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') {
             Add-Type -AssemblyName System.Windows.Forms
-            [void][Windows.Forms.MessageBox]::Show($data.Message, $data.Title)
+            if ($failure) {
+                [void][Windows.Forms.MessageBox]::Show($data.Failure, $data.Title, 'OK', 'Warning')
+            } else {
+                $cleanup = if ($downloadRemoved) { $data.Cleaned } else { $data.CleanupPending }
+                [void][Windows.Forms.MessageBox]::Show($data.Success + "`n`n" + $cleanup, $data.Title, 'OK', 'Information')
+            }
         }
         """;
 }

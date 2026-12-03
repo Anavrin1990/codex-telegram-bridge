@@ -122,6 +122,11 @@ try {
         !(Select-String -LiteralPath $trace -SimpleMatch 'Verified installer removed.' -Quiet)) {
         throw 'The helper did not directly remove its verified installer before restarting the tray.'
     }
+    $setupText = Get-Content -Raw -LiteralPath $helperLog
+    if ($setupText -notmatch '(?i)\bSILENT\b' -or $setupText -match '(?i)\bVERYSILENT\b' -or
+        $setupText -notmatch 'Bridge Setup phase: activation' -or $setupText -notmatch 'Bridge Setup phase: cleanup') {
+        throw 'The helper did not use visible Setup progress with activation and cleanup stages.'
+    }
     if ((Get-Content -Raw -LiteralPath $packagePath | ConvertFrom-Json).version -ne $fixtureVersion) {
         throw 'The helper did not replace the previous runtime version.'
     }

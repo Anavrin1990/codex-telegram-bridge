@@ -14,6 +14,7 @@ internal sealed class BridgeControlForm : Form
     private readonly Label _codexValue = new();
     private readonly ToolStripMenuItem _codexStatusItem = new() { Enabled = false };
     private readonly BridgeRuntimeManager _runtime;
+    private readonly string _installedVersion;
     private readonly InstalledFeatures? _features;
     private readonly TrayUpdates? _updates;
     private readonly Icon _normalIcon = TrayIconFactory.CreateIcon();
@@ -43,6 +44,7 @@ internal sealed class BridgeControlForm : Form
         AutostartManager autostart)
     {
         _runtime = runtime;
+        _installedVersion = ReadVersion(runtime.BridgeRoot);
         _language = new(runtime.DataDirectory, System.Globalization.CultureInfo.CurrentUICulture);
         _features = runtime.IsInstalled ? new(runtime.BridgeRoot, runtime.DataDirectory) : null;
         _updates = _features is null ? null : new(_features.CheckAsync, _features.DownloadAsync);
@@ -51,7 +53,7 @@ internal sealed class BridgeControlForm : Form
 
         Icon = _normalIcon;
         Text = "Codex Telegram Bridge";
-        ClientSize = new Size(530, 260);
+        ClientSize = new Size(530, 290);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -79,6 +81,23 @@ internal sealed class BridgeControlForm : Form
         Shown += async (_, _) => await OnShownAsync();
         FormClosing += OnFormClosing;
         FormClosed += (_, _) => OnFormClosed();
+    }
+
+    private static string ReadVersion(string root)
+    {
+        try
+        {
+            using var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(root, "package.json")));
+            if (manifest.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                manifest.RootElement.TryGetProperty("version", out var value) &&
+                value.ValueKind == System.Text.Json.JsonValueKind.String &&
+                Version.TryParse(value.GetString(), out var parsed))
+                return parsed.ToString();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (System.Text.Json.JsonException) { }
+        return "—";
     }
 
     public void ShowWindow()
@@ -180,14 +199,15 @@ internal sealed class BridgeControlForm : Form
             Dock = DockStyle.Fill,
             Padding = new Padding(14),
             ColumnCount = 2,
-            RowCount = 6
+            RowCount = 7
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        AddValueRow(layout, 0, UiLabel("Bridge", "Бридж"), _bridgeValue);
-        AddValueRow(layout, 1, UiLabel("Codex", "Codex"), _codexValue);
-        AddValueRow(layout, 2, UiLabel("Autostart", "Автозагрузка"), _autostartValue);
+        AddValueRow(layout, 0, UiLabel("Version", "Версия"), new Label { Text = _installedVersion });
+        AddValueRow(layout, 1, UiLabel("Bridge", "Бридж"), _bridgeValue);
+        AddValueRow(layout, 2, UiLabel("Codex", "Codex"), _codexValue);
+        AddValueRow(layout, 3, UiLabel("Autostart", "Автозагрузка"), _autostartValue);
 
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         var bridgeButtons = BuildButtonsPanel(_startBridgeButton, _stopBridgeButton);
@@ -195,8 +215,8 @@ internal sealed class BridgeControlForm : Form
         Bind(_stopBridgeButton, "Stop bridge", "Остановить бридж");
         _startBridgeButton.Click += async (_, _) => await RunActionAsync(StartBridgeAsync);
         _stopBridgeButton.Click += async (_, _) => await RunActionAsync(StopBridgeAsync);
-        layout.Controls.Add(UiLabel("Bridge", "Бридж"), 0, 3);
-        layout.Controls.Add(bridgeButtons, 1, 3);
+        layout.Controls.Add(UiLabel("Bridge", "Бридж"), 0, 4);
+        layout.Controls.Add(bridgeButtons, 1, 4);
 
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         var codexButtons = BuildButtonsPanel(_startCodexButton, _stopCodexButton);
@@ -204,8 +224,8 @@ internal sealed class BridgeControlForm : Form
         Bind(_stopCodexButton, "Stop Codex", "Остановить Codex");
         _startCodexButton.Click += async (_, _) => await RunActionAsync(StartCodexAsync);
         _stopCodexButton.Click += async (_, _) => await RunActionAsync(StopCodexAsync);
-        layout.Controls.Add(UiLabel("Codex", "Codex"), 0, 4);
-        layout.Controls.Add(codexButtons, 1, 4);
+        layout.Controls.Add(UiLabel("Codex", "Codex"), 0, 5);
+        layout.Controls.Add(codexButtons, 1, 5);
 
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         var toolsButtons = BuildButtonsPanel(_toggleAutostartButton, _openLogsButton);
@@ -213,8 +233,8 @@ internal sealed class BridgeControlForm : Form
         Bind(_openLogsButton, "Open logs", "Открыть журнал");
         _toggleAutostartButton.Click += async (_, _) => await RunActionAsync(ToggleAutostartAsync);
         _openLogsButton.Click += async (_, _) => await RunActionAsync(OpenLogsAsync);
-        layout.Controls.Add(UiLabel("Tools", "Инструменты"), 0, 5);
-        layout.Controls.Add(toolsButtons, 1, 5);
+        layout.Controls.Add(UiLabel("Tools", "Инструменты"), 0, 6);
+        layout.Controls.Add(toolsButtons, 1, 6);
 
         Controls.Add(layout);
     }
@@ -222,6 +242,9 @@ internal sealed class BridgeControlForm : Form
     private ContextMenuStrip BuildTrayMenu()
     {
         var menu = new ContextMenuStrip();
+        var version = new ToolStripMenuItem { Enabled = false };
+        Bind(version, $"Version {_installedVersion}", $"Версия {_installedVersion}");
+        menu.Items.Add(version);
         void Add(ToolStripItemCollection items, string en, string ru, EventHandler click) => Bind(items.Add("", null, click), en, ru);
         Add(menu.Items, "Show", "Открыть окно", (_, _) => ShowWindow());
         menu.Items.Add(new ToolStripSeparator());
@@ -381,7 +404,7 @@ internal sealed class BridgeControlForm : Form
 
     private async Task ExitAsync(PreparedUpdate? update = null)
     {
-        if (_exiting)
+        if (_exiting || (update is null && _installingUpdate))
         {
             return;
         }
@@ -399,9 +422,7 @@ internal sealed class BridgeControlForm : Form
             }
             await StopBridgeAsync();
             if (update is not null)
-                UpdateInstaller.Queue(update, _runtime.BridgeRoot, _runtime.DataDirectory, Text,
-                    T("The update could not be installed. The tray will restart if its previous version is available.",
-                      "Не удалось установить обновление. Трей перезапустится, если предыдущая версия доступна."));
+                UpdateInstaller.Queue(update, _runtime.BridgeRoot, _runtime.DataDirectory, _language);
             _allowClose = true;
             Close();
         }
@@ -488,16 +509,28 @@ internal sealed class BridgeControlForm : Form
         // The displayed "Update to…" action is consent. A mere check never installs.
         var installRequested = interactive && _updates.Available is not null;
         _checkingUpdates = true;
+        using var progress = installRequested ? new UpdateProgressForm(_language, _installedVersion) : null;
         try
         {
+            progress?.Show();
+            progress?.Activate();
             RefreshUpdateIndicator();
             if (!interactive)
             {
                 await _updates.CheckAsync();
                 return;
             }
-            var prepared = await _updates.PrepareAsync(installRequested, result => HandleUpdateCheck(result, installRequested));
-            if (prepared is not null && !_exiting && !IsDisposed) await ExitAsync(prepared);
+            var prepared = await _updates.PrepareAsync(installRequested, result =>
+            {
+                if (!HandleUpdateCheck(result, installRequested)) return false;
+                progress?.Report(UpdatePhase.Downloading, result.Release!.Version);
+                return true;
+            });
+            if (prepared is not null && !_exiting && !IsDisposed)
+            {
+                progress?.Report(UpdatePhase.Installing, prepared.Version);
+                await ExitAsync(prepared);
+            }
         }
         catch (Exception error)
         {

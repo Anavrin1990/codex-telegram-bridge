@@ -83,7 +83,9 @@ try {
 
 ## Update and recover
 
-The tray checks for a newer stable release at startup and periodically while running. When it finds one, an amber dot appears on the icon. Right-click and choose **Update to…**. This action checks again, downloads and verifies Setup using SHA-256, installs the newest stable release, removes the downloaded installer, and restarts the tray and bridge. Codex Desktop stays open. Detecting an update alone never downloads or installs it.
+The installed version is shown at the top of the tray menu and in the main window (double-click the tray icon). No network connection is needed to see it.
+
+The tray checks for newer stable releases at startup and periodically. An amber dot indicates an available release. Choose **Update to…** to open the progress window for rechecking, downloading and verifying Setup using SHA-256. Setup shows installation progress. The updater removes its download, restarts the tray and reports the installed version. Codex Desktop stays open, and your data and settings are preserved. Checking alone never downloads or installs a release.
 
 If you are upgrading from version 1.1.5 or earlier, the old tray only downloads Setup. Exit the old tray and run the verified installer manually if prompted.
 
