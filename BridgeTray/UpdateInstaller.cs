@@ -39,6 +39,8 @@ internal static class UpdateInstaller
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand",
             Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
             start.ArgumentList.Add(arg);
+        // A PowerShell 7 parent can give Windows PowerShell an incompatible module path.
+        start.Environment.Remove("PSModulePath");
 
         using var helper = Process.Start(start) ?? throw new InvalidOperationException("Could not start the update helper.");
     }
@@ -46,34 +48,56 @@ internal static class UpdateInstaller
     private const string ApplyScript = """
         $ErrorActionPreference = 'Stop'
         $exited = $false
+        $failure = $null
+        $helperLog = [IO.Path]::Combine([IO.Path]::GetDirectoryName($data.Log), 'update-helper.log')
+        function Trace([string]$message) {
+            try { [IO.File]::AppendAllText($helperLog, $message + [Environment]::NewLine) } catch { }
+        }
         try {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($data.Log))
+            try { [IO.File]::WriteAllText($helperLog, '') } catch { }
+            Trace 'Waiting for tray shutdown.'
             $parent = Get-Process -Id $data.Parent -ErrorAction SilentlyContinue
             if ($parent) {
                 $same = $false
                 try { $same = $parent.StartTime.ToUniversalTime().Ticks -eq [long]$data.Start }
                 catch { if (!$parent.HasExited) { throw } }
-                if ($same -and !$parent.WaitForExit(30000)) { return }
+                if ($same -and !$parent.WaitForExit(30000)) { throw 'Timed out waiting for the tray to exit.' }
             }
             $exited = $true
             # Hold a read handle through launch so the file cannot be replaced after hashing.
             $stream = [IO.File]::Open($data.Setup, 'Open', 'Read', 'Read')
             try {
-                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $data.Sha256) {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+                finally { $sha.Dispose() }
+                if ($digest -ne $data.Sha256) {
                     throw 'Setup digest changed.'
                 }
-                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($data.Log))
+                Trace 'The installer digest matches. Starting Setup.'
                 $logArgument = '/LOG="' + $data.Log + '"'
                 $setup = Start-Process -FilePath $data.Setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',$logArgument -PassThru
             } finally { $stream.Dispose() }
             $setup.WaitForExit()
             if ($setup.ExitCode -ne 0) { throw "Setup exit code: $($setup.ExitCode)." }
+            Trace 'Setup completed.'
         } catch {
-            Add-Type -AssemblyName System.Windows.Forms
-            [void][Windows.Forms.MessageBox]::Show($data.Message, $data.Title)
+            $failure = $_.Exception.Message
+            Trace $failure
         } finally {
             if ($exited -and (Test-Path -LiteralPath $data.Tray -PathType Leaf)) {
-                Start-Process -FilePath $data.Tray -WorkingDirectory (Split-Path -LiteralPath $data.Tray) -WindowStyle Hidden
+                try {
+                    Start-Process -FilePath $data.Tray -WorkingDirectory (Split-Path -LiteralPath $data.Tray) -WindowStyle Hidden
+                    Trace 'Tray restart requested.'
+                } catch {
+                    $failure = $_.Exception.Message
+                    Trace $failure
+                }
             }
+        }
+        if ($failure -and [Environment]::UserInteractive -and $env:GITHUB_ACTIONS -ne 'true') {
+            Add-Type -AssemblyName System.Windows.Forms
+            [void][Windows.Forms.MessageBox]::Show($data.Message, $data.Title)
         }
         """;
 }

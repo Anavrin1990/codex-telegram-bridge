@@ -110,6 +110,8 @@ try {
     }
     if (!$helperTray -or !(Test-Path -LiteralPath $helperLog) -or (Test-Path -LiteralPath $oldOnly)) {
         if (Test-Path -LiteralPath $helperLog) { Get-Content -LiteralPath $helperLog -Tail 40 }
+        $trace = Join-Path $data 'logs/update-helper.log'
+        if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace -Tail 20 }
         throw 'The update helper did not replace and restart the installed tray.'
     }
 } finally {
