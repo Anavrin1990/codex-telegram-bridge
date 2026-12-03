@@ -251,16 +251,20 @@ internal static class Program
     private static void AssertUpdateTrayTooltip(List<string> failures)
     {
         var root = Path.Combine(Path.GetTempPath(), "bridge-tooltip-" + Guid.NewGuid().ToString("N"));
-        foreach (var (locale, ready, downloading) in new[]
+        foreach (var (locale, ready, downloading, checkInProgress) in new[]
         {
-            ("en-US", "Codex Telegram Bridge: 1.1.8 available", "Codex Telegram Bridge: downloading 1.1.8"),
-            ("ru-RU", "Codex Telegram Bridge: доступна 1.1.8", "Codex Telegram Bridge: скачивание 1.1.8")
+            ("en-US", "Codex Telegram Bridge: 1.1.8 available", "Codex Telegram Bridge: downloading 1.1.8", "Checking for updates…"),
+            ("ru-RU", "Codex Telegram Bridge: доступна 1.1.8", "Codex Telegram Bridge: скачивание 1.1.8", "Проверяем обновления…")
         })
         {
             var language = new BridgeTray.UiLanguage(root, System.Globalization.CultureInfo.GetCultureInfo(locale));
             if (BridgeTray.TrayUpdates.Tooltip(language, "1.1.8", false) != ready ||
                 BridgeTray.TrayUpdates.Tooltip(language, "1.1.8", true) != downloading)
                 failures.Add($"The {locale} tray tooltip did not reflect the download state.");
+            if (BridgeTray.TrayUpdates.MenuLabel(language, null, true, false) != checkInProgress ||
+                BridgeTray.TrayUpdates.MenuLabel(language, "1.1.8", true, false) != checkInProgress ||
+                BridgeTray.TrayUpdates.MenuLabel(language, "1.1.8", true, true) == checkInProgress)
+                failures.Add($"The {locale} menu did not distinguish checking from downloading.");
         }
     }
 

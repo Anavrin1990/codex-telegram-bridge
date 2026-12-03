@@ -174,9 +174,7 @@ internal sealed class BridgeControlForm : Form
     {
         if (_updateItem is null || _exiting || IsDisposed) return;
         var update = _updates?.Available;
-        _updateItem.Text = update is null ? T("Check for updates…", "Проверить обновления…")
-            : _installingUpdate ? T($"Downloading {update.Version}…", $"Скачивание {update.Version}…")
-            : T($"Update to {update.Version}…", $"Обновить до {update.Version}…");
+        _updateItem.Text = TrayUpdates.MenuLabel(_language, update?.Version, _checkingUpdates, _installingUpdate);
         _updateItem.Tag = update is null ? null : "update-available";
         _updateItem.Enabled = !_checkingUpdates;
         var nextIcon = update is null ? _normalIcon : _updateIcon;

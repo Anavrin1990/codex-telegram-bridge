@@ -8,6 +8,16 @@ internal sealed class TrayUpdates(Func<Task<UpdateCheck>> check, Func<string, Ta
         ? language.Text($"Codex Telegram Bridge: downloading {version}", $"Codex Telegram Bridge: скачивание {version}")
         : language.Text($"Codex Telegram Bridge: {version} available", $"Codex Telegram Bridge: доступна {version}");
 
+    internal static string MenuLabel(UiLanguage language, string? version, bool checking, bool downloading)
+    {
+        if (downloading && version is not null)
+            return language.Text($"Downloading {version}…", $"Скачивание {version}…");
+        if (checking)
+            return language.Text("Checking for updates…", "Проверяем обновления…");
+        return version is null ? language.Text("Check for updates…", "Проверить обновления…")
+            : language.Text($"Update to {version}…", $"Обновить до {version}…");
+    }
+
     public async Task<UpdateCheck> CheckAsync()
     {
         var result = await check();
