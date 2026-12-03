@@ -228,22 +228,24 @@ internal static class Program
         if (updates.Available?.Version != "1.1.6" || downloads.Count != 0)
             failures.Add("Startup should only check and retain the version for the tray badge.");
         advertised = "1.1.7";
-        await updates.PrepareAsync(false, _ => true);
-        if (downloads.Count != 0) failures.Add("Checking the catalog started an unapproved download.");
-        var approved = "";
-        await updates.PrepareAsync(true, result =>
+        var offered = "";
+        var declined = await updates.PrepareInteractiveAsync(result =>
         {
-            approved = result.Release!.Version;
+            offered = result.Release!.Version;
             return false;
         });
-        if (approved != "1.1.7" || downloads.Count != 0)
-            failures.Add("Clicking update should refresh the catalog first and not download if its tray is closing.");
-        var prepared = await updates.PrepareAsync(true, _ => true);
+        if (declined is not null || offered != "1.1.7" || downloads.Count != 0 || updates.Available?.Version != offered)
+            failures.Add("No should leave the fresh release in the menu without downloading.");
+        var prepared = await updates.PrepareInteractiveAsync(result =>
+        {
+            if (downloads.Count != 0) failures.Add("Downloading started before the user answered.");
+            return result.Release?.Version == "1.1.7";
+        });
         verifiable = false;
-        var unverified = await updates.PrepareAsync(true, _ => true);
-        if (checkedCount != 5 || !downloads.SequenceEqual(["1.1.7"]) || unverified is not null ||
+        var unverified = await updates.PrepareInteractiveAsync(_ => true);
+        if (checkedCount != 4 || !downloads.SequenceEqual(["1.1.7"]) || unverified is not null ||
             prepared?.Sha256 != sha || prepared.Path != "setup-fixture.exe" || prepared.Version != "1.1.7")
-            failures.Add("Explicit Update should download only the freshly checked latest version.");
+            failures.Add("Yes should download the verified release immediately, and unverified releases must not be downloaded.");
     }
 
     private static void AssertUpdateTrayTooltip(List<string> failures)

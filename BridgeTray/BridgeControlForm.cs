@@ -507,24 +507,32 @@ internal sealed class BridgeControlForm : Form
     private async Task CheckForUpdatesAsync(bool interactive)
     {
         if (_updates is null || _checkingUpdates || _exiting) return;
-        // The displayed "Update to…" action is consent. A mere check never installs.
+        // An explicit Update click is consent; a manual check may ask for it.
+        // Startup and timer checks never enter the interactive path.
         var installRequested = interactive && _updates.Available is not null;
         _checkingUpdates = true;
-        using var progress = installRequested ? new UpdateProgressForm(_language, _installedVersion) : null;
+        UpdateProgressForm? progress = null;
+        void ShowProgress(UpdatePhase phase, string? version = null)
+        {
+            progress ??= new UpdateProgressForm(_language, _installedVersion);
+            progress.Report(phase, version);
+            if (progress.Visible) return;
+            progress.Show();
+            progress.Activate();
+        }
         try
         {
-            progress?.Show();
-            progress?.Activate();
             RefreshUpdateIndicator();
             if (!interactive)
             {
                 await _updates.CheckAsync();
                 return;
             }
-            var prepared = await _updates.PrepareAsync(installRequested, result =>
+            if (installRequested) ShowProgress(UpdatePhase.Checking);
+            var prepared = await _updates.PrepareInteractiveAsync(result =>
             {
                 if (!HandleUpdateCheck(result, installRequested)) return false;
-                progress?.Report(UpdatePhase.Downloading, result.Release!.Version);
+                ShowProgress(UpdatePhase.Downloading, result.Release!.Version);
                 return true;
             });
             if (prepared is not null && !_exiting && !IsDisposed)
@@ -541,6 +549,7 @@ internal sealed class BridgeControlForm : Form
         }
         finally
         {
+            progress?.Dispose();
             _checkingUpdates = false;
             _installingUpdate = false;
             RefreshUpdateIndicator();
@@ -565,12 +574,11 @@ internal sealed class BridgeControlForm : Form
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(release.Page) { UseShellExecute = true });
             return false;
         }
-        if (!installRequested)
-        {
-            MessageBox.Show(T($"Version {release.Version} is available. Choose Update to {release.Version} in the tray menu to install it.",
-                $"Доступна версия {release.Version}. Для установки выберите «Обновить до {release.Version}» в меню трея."), Text);
+        if (!installRequested && MessageBox.Show(
+            T($"Version {release.Version} is available. Download and install it now? Codex will stay open.",
+              $"Доступна версия {release.Version}. Скачать и установить сейчас? Codex останется открыт."),
+            Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return false;
-        }
         _installingUpdate = true;
         RefreshUpdateIndicator();
         return true;

@@ -85,7 +85,7 @@ try {
 
 The installed version is shown at the top of the tray menu and in the main window (double-click the tray icon). No network connection is needed to see it.
 
-The tray checks for newer stable releases at startup and periodically. An amber dot indicates an available release. Choose **Update to…** to open the progress window for rechecking, downloading and verifying Setup using SHA-256. Setup shows installation progress. The updater removes its download, restarts the tray and reports the installed version. Codex Desktop stays open, and your data and settings are preserved. Checking alone never downloads or installs a release.
+The tray checks for newer stable releases at startup and periodically. An amber dot indicates an available release. After a manual check, choose **Yes** to update now or **No** to leave **Update to…** in the tray menu. The progress window shows downloading and SHA-256 verification, followed by Setup's installation progress. The updater removes its download, restarts the tray and reports the installed version. Codex Desktop stays open, and your data and settings are preserved. Background checks never download or install a release.
 
 If you are upgrading from version 1.1.5 or earlier, the old tray only downloads Setup. Exit the old tray and run the verified installer manually if prompted.
 

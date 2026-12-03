@@ -15,10 +15,10 @@ internal sealed class TrayUpdates(Func<Task<UpdateCheck>> check, Func<string, Ta
         return result;
     }
 
-    public async Task<PreparedUpdate?> PrepareAsync(bool installRequested, Func<UpdateCheck, bool> onChecked)
+    public async Task<PreparedUpdate?> PrepareInteractiveAsync(Func<UpdateCheck, bool> authorize)
     {
         var result = await CheckAsync();
-        if (!onChecked(result) || !installRequested || result.Release is not { Download: { } verified } release)
+        if (!authorize(result) || result.Release is not { Download: { } verified } release)
             return null;
 
         var installer = await download(release.Version);
