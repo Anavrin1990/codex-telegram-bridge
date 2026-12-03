@@ -171,6 +171,8 @@ internal static class Program
             if (menu.Items[0].Text != "Версия 1.2.3" ||
                 !Descendants(form).OfType<Label>().Any(x => x.Text == "1.2.3"))
                 failures.Add("The installed version must be visible in the Russian tray menu and form without a network check.");
+            if (icon.Text != "Codex Telegram Bridge 1.2.3: работает")
+                failures.Add("The standard tray tooltip did not show the installed version.");
             if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Бридж: работает (1)") ||
                 !menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Открыть окно") ||
                 !Descendants(form).OfType<Button>().Any(x => x.Text == "Остановить бридж"))
@@ -182,6 +184,8 @@ internal static class Program
             language.DropDownItems.OfType<ToolStripMenuItem>().Single(x => x.Text == "English").PerformClick();
             if (menu.Items[0].Text != "Version 1.2.3")
                 failures.Add("Changing tray language must also relocalize the installed version.");
+            if (icon.Text != "Codex Telegram Bridge 1.2.3: running")
+                failures.Add("The installed version was lost after switching the tooltip language.");
             if (!menu.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Bridge: running (1)") ||
                 !Descendants(form).OfType<Button>().Any(x => x.Text == "Stop bridge"))
                 failures.Add("English locale did not restore the live tray menu and form buttons.");
