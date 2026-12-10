@@ -107,8 +107,51 @@ interface GetFileResult {
 
 interface TelegramApiResponse<T> {
   description?: string;
+  parameters?: { retry_after?: number };
   ok: boolean;
   result: T;
+}
+
+export class TelegramHttpError extends Error {
+  constructor(method: string, readonly status: number, readonly retryAfterSeconds?: number) {
+    super(`Telegram API ${method} failed with HTTP ${status}.`);
+  }
+}
+
+export async function startTelegramPolling(
+  bot: {
+    deleteWebHook(signal?: AbortSignal): Promise<unknown>;
+    setMyCommands(commands: BotCommand[], signal?: AbortSignal): Promise<unknown>;
+    startPolling(): Promise<void>;
+  },
+  commands: BotCommand[],
+  { wait = delay, log = (message: string) => process.stderr.write(`[telegram startup] ${message}\n`) }:
+    { wait?: (ms: number) => Promise<void>; log?: (message: string) => void } = {}
+): Promise<void> {
+  let backoff = 2000;
+  for (;;) {
+    try {
+      await bot.deleteWebHook(AbortSignal.timeout(12_000));
+      break;
+    } catch (error) {
+      const status = error instanceof TelegramHttpError ? error.status : null;
+      const retryable = status === 429 || (status !== null && status >= 500 && status <= 599) ||
+        (error instanceof TypeError && error.message === "fetch failed") ||
+        (error instanceof Error && error.name === "TimeoutError");
+      if (!retryable) throw error;
+      const retryAfter = error instanceof TelegramHttpError ? error.retryAfterSeconds : undefined;
+      const waitMs = Math.min(2_147_000_000, Math.max(backoff, (retryAfter ?? 0) * 1000));
+      log(`deleteWebhook: ${status === null ? "temporary network error" : `HTTP ${status}`}; retrying in ${waitMs} ms.`);
+      await wait(waitMs);
+      backoff = Math.min(backoff * 2, 60_000);
+    }
+  }
+  try {
+    await bot.setMyCommands(commands, AbortSignal.timeout(12_000));
+  } catch {
+    log("setMyCommands failed; receiving messages without refreshing the command menu.");
+  }
+  await bot.startPolling();
 }
 
 interface TelegramUpdate {
@@ -173,15 +216,15 @@ export default class TelegramBot {
     return true;
   }
 
-  async deleteWebHook(): Promise<boolean> {
-    await this.callApi("deleteWebhook");
+  async deleteWebHook(signal?: AbortSignal): Promise<boolean> {
+    await this.callApi("deleteWebhook", undefined, signal);
     return true;
   }
 
-  async setMyCommands(commands: BotCommand[]): Promise<boolean> {
+  async setMyCommands(commands: BotCommand[], signal?: AbortSignal): Promise<boolean> {
     await this.callApi("setMyCommands", {
       commands
-    });
+    }, signal);
 
     return true;
   }
@@ -294,7 +337,13 @@ export default class TelegramBot {
     });
 
     if (!response.ok) {
-      throw new Error(`Telegram API ${method} failed with HTTP ${response.status}.`);
+      let retryAfter: number | undefined;
+      if (response.status === 429 && method === "deleteWebhook") {
+        const json = await response.json().catch(() => null) as TelegramApiResponse<unknown> | null;
+        const seconds = json?.parameters?.retry_after ?? Number(response.headers.get("retry-after"));
+        if (Number.isSafeInteger(seconds) && seconds > 0) retryAfter = seconds;
+      }
+      throw new TelegramHttpError(method, response.status, retryAfter);
     }
 
     const result = (await response.json()) as TelegramApiResponse<T>;

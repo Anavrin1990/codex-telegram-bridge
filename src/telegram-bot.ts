@@ -20,6 +20,7 @@ import TelegramBot, {
   InlineKeyboardMarkup,
   Message,
   SendMessageOptions,
+  startTelegramPolling,
   TelegramMessageEntity,
   User
 } from "./telegram-api";
@@ -231,9 +232,7 @@ export class TelegramCodexBridge {
       );
     });
 
-    await this.bot.deleteWebHook();
-    await this.bot.setMyCommands(buildTelegramCommands());
-    await this.bot.startPolling();
+    await startTelegramPolling(this.bot, buildTelegramCommands());
     await this.restoreTailers();
   }
 

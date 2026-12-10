@@ -22,3 +22,5 @@ Use `BindingFlags.DeclaredOnly` when reflecting the tray's private `OnFormClosed
 The tray starts Windows PowerShell for the update handoff. A PowerShell 7 parent can supply an incompatible `PSModulePath`, leaving `Get-FileHash` unavailable. Reset the child module path and hash the open file with .NET SHA-256. The handoff writes `logs/update-helper.log` separately from Inno Setup's log, so a failure before Setup starts is visible.
 
 On the disposable runner, after proving that the installed tray restarted, wait for its bundled Node startup check to exit before testing uninstall. Setup correctly refuses to alter an active payload even when the tray itself has already stopped.
+
+If the tray is visible but says Bridge is stopped and startup only logged `TypeError: fetch failed`, probe Telegram `getMe` without logging the token, then restart only the tray once Telegram is reachable. The startup retry belongs to the Telegram RPC, not to the whole bridge; rerunning the latter would register handlers twice. Do not acknowledge or drop pending updates during diagnostics.
