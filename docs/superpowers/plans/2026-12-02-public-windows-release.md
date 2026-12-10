@@ -24,3 +24,5 @@ The tray starts Windows PowerShell for the update handoff. A PowerShell 7 parent
 On the disposable runner, after proving that the installed tray restarted, wait for its bundled Node startup check to exit before testing uninstall. Setup correctly refuses to alter an active payload even when the tray itself has already stopped.
 
 If the tray is visible but says Bridge is stopped and startup only logged `TypeError: fetch failed`, probe Telegram `getMe` without logging the token, then restart only the tray once Telegram is reachable. The startup retry belongs to the Telegram RPC, not to the whole bridge; rerunning the latter would register handlers twice. Do not acknowledge or drop pending updates during diagnostics.
+
+An HTTP 200 does not guarantee a complete Telegram response: a reset during `response.json()` can surface as `TypeError: terminated` with `UND_ERR_SOCKET` rather than `fetch failed`. The startup suite covers both transport failures.

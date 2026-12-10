@@ -118,6 +118,21 @@ export class TelegramHttpError extends Error {
   }
 }
 
+const retryableTelegramTransportCodes = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+  "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"
+]);
+
+function isTemporaryTelegramTransportError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError") return true;
+  if (!(error instanceof TypeError)) return false;
+  const cause = error.cause;
+  if (typeof cause === "object" && cause !== null && "code" in cause &&
+      typeof cause.code === "string" && retryableTelegramTransportCodes.has(cause.code)) return true;
+  return error.message === "fetch failed";
+}
+
 export async function startTelegramPolling(
   bot: {
     deleteWebHook(signal?: AbortSignal): Promise<unknown>;
@@ -136,8 +151,7 @@ export async function startTelegramPolling(
     } catch (error) {
       const status = error instanceof TelegramHttpError ? error.status : null;
       const retryable = status === 429 || (status !== null && status >= 500 && status <= 599) ||
-        (error instanceof TypeError && error.message === "fetch failed") ||
-        (error instanceof Error && error.name === "TimeoutError");
+        isTemporaryTelegramTransportError(error);
       if (!retryable) throw error;
       const retryAfter = error instanceof TelegramHttpError ? error.retryAfterSeconds : undefined;
       const waitMs = Math.min(2_147_000_000, Math.max(backoff, (retryAfter ?? 0) * 1000));

@@ -1,6 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { startTelegramPolling, TelegramHttpError } from "../src/telegram-api";
+import TelegramBot, { startTelegramPolling, TelegramHttpError } from "../src/telegram-api";
+
+test("a reset while reading Telegram's HTTP response retries before polling", async t => {
+  const waits: number[] = [];
+  let responses = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++responses === 1) {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.error(new TypeError("terminated", { cause: { code: "UND_ERR_SOCKET" } }));
+        }
+      });
+      return new Response(body);
+    }
+    return Response.json({ ok: true, result: true });
+  });
+  const bot = new TelegramBot("fixture");
+  let polling = 0;
+  t.mock.method(bot, "startPolling", async () => { polling++; });
+  await startTelegramPolling(bot, [], { wait: async ms => { waits.push(ms); }, log: () => {} });
+  assert.deepEqual(waits, [2000]);
+  assert.equal(responses, 3);
+  assert.equal(polling, 1);
+});
 
 test("Telegram startup retries transient requests and still polls if commands cannot be saved", async () => {
   const calls: string[] = [];
