@@ -40,6 +40,7 @@ test("faster-whisper uses configured CUDA libraries and falls back to CPU if GPU
     await fs.writeFile(path.join(dir, name), "");
   }
   const cudaDllDir = path.join(dir, "CUDA libraries");
+  await fs.mkdir(cudaDllDir);
   const attempts: string[][] = [];
   const transcriber = new LocalVoiceTranscriber({
     dataDir: dir, enabled: true, ffmpegPath: "ffmpeg", pythonPath: "local-python",

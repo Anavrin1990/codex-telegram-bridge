@@ -37,8 +37,17 @@ export class LocalVoiceTranscriber {
 
     const transcriptsDir = path.join(this.config.dataDir, "voice-transcripts");
     await fs.mkdir(transcriptsDir, { recursive: true });
+    let tryGpu = this.config.useGpu;
+    if (tryGpu && this.config.pythonPath && this.config.cudaDllDir) {
+      // Migrated installations may point to a moved DLL directory. Never search unrelated folders for DLLs.
+      const directory = await fs.stat(this.config.cudaDllDir).catch(() => null);
+      if (!directory?.isDirectory()) {
+        process.stderr.write("[voice] GPU skipped (cuda-directory-unavailable); using CPU.\n");
+        tryGpu = false;
+      }
+    }
     let lastError: string | null = null;
-    for (const useGpu of [this.config.useGpu, false]) {
+    for (const useGpu of [tryGpu, false]) {
       const destinationPath = path.join(transcriptsDir, `${crypto.randomUUID()}.txt`);
       try {
         const completed = this.config.pythonPath
@@ -61,7 +70,7 @@ export class LocalVoiceTranscriber {
           if (error.code !== "ENOENT") process.stderr.write("[voice] Temporary transcript could not be removed.\n");
         });
       }
-      if (useGpu) process.stderr.write("[voice] CUDA transcription produced no result; retrying on CPU.\n");
+      if (useGpu) process.stderr.write(`[voice] GPU transcription failed (${failureReason(lastError)}); retrying on CPU.\n`);
     }
     return this.buildResult(startedAt, null, lastError);
   }
@@ -131,6 +140,17 @@ export class LocalVoiceTranscriber {
 interface ProcessResult {
   error: string | null;
   ok: boolean;
+}
+
+// Decoder errors can contain local paths or input data. Only log fixed categories.
+function failureReason(error: string | null): string {
+  if (!error) return "inference";
+  if (/timed out/i.test(error)) return "timeout";
+  if (/out of memory|alloc_failed/i.test(error)) return "out-of-memory";
+  if (/(cublas|cudnn|cudart).*?(\.dll|not found|cannot be loaded)/i.test(error)) return "cuda-library";
+  if (/empty result|output was not readable/i.test(error)) return "no-output";
+  if (/failed to start/i.test(error)) return "launch";
+  return "inference";
 }
 
 function runProcess(command: string, args: string[], timeoutMs: number, input?: Buffer): Promise<ProcessResult> {

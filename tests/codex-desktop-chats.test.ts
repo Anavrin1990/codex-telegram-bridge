@@ -3,6 +3,61 @@ import net from "node:net";
 import test from "node:test";
 import { DesktopChatCreator, DesktopToolRejectedError, NativeAppToolsClient, orderDesktopPipeNames } from "../src/codex-desktop-chats";
 
+function stopFixture() {
+  const thread = { id: "chosen", hostId: "local", kind: "codex", status: { type: "active" } };
+  const active = { thread, turns: [{ status: "inProgress", id: "turn1" }] };
+  const idle = { thread: { ...thread, status: { type: "idle" } } };
+  const replies: unknown[] = [];
+  const sends: Record<string, unknown>[] = [];
+  const creator = new DesktopChatCreator({ connect: async () => ({
+    catalog: { projects: [] },
+    call: async (tool, args) => {
+      assert.equal(args.threadId, "chosen");
+      assert.equal(args.hostId, "local");
+      if (tool === "read_thread") {
+        assert.equal(args.itemLimit, 1);
+        assert.equal(args.maxOutputCharsPerItem, 0);
+        const next = replies.shift();
+        if (next instanceof Error) throw next;
+        return next;
+      }
+      assert.equal(tool, "send_message_to_thread");
+      sends.push(args);
+    }
+  }) });
+  return { active, idle, sends, replies, stop: (current = true) => creator.requestStop("chosen", "ru", async () => current) };
+}
+
+test("Desktop stop never starts an idle chat or steers an unrelated thread", async () => {
+  const f = stopFixture();
+  f.replies.push(f.idle, { ...f.active, thread: { ...f.active.thread, id: "different" } },
+    { ...f.active, thread: { ...f.active.thread, hostId: "remote" } }, { ...f.active, turns: [] }, f.active);
+  assert.equal(await f.stop(), "idle");
+  for (let i = 0; i < 3; i++) assert.equal(await f.stop(), "unavailable");
+  assert.equal(await f.stop(false), "changed");
+  assert.deepEqual(f.sends, []);
+});
+
+test("Desktop stop reads back idle, never resends after a lost confirmation or a new turn", async () => {
+  const f = stopFixture();
+  f.replies.push(f.active, f.idle, f.active, new Error("closed"), f.active,
+    { ...f.active, turns: [{ status: "inProgress", id: "turn2" }] });
+  assert.equal(await f.stop(), "stopped");
+  assert.equal(await f.stop(), "pending");
+  assert.equal(await f.stop(), "changed");
+  assert.equal(f.sends.length, 3);
+  assert.match(String(f.sends[0].prompt), /^Стоп/);
+});
+
+test("a blocked turn is not steered and a lost thread is not confirmation", async () => {
+  const f = stopFixture();
+  f.replies.push({ ...f.active, thread: { ...f.active.thread, status: { type: "active", activeFlags: ["waitingOnApproval"] } } },
+    f.active, { thread: { ...f.active.thread, status: { type: "notLoaded" } } });
+  assert.equal(await f.stop(), "unavailable");
+  assert.equal(await f.stop(), "pending");
+  assert.equal(f.sends.length, 1);
+});
+
 test("Desktop creation resolves the saved local project, keeps attachments and never retries a write", async () => {
   const calls: any[] = [];
   const creator = new DesktopChatCreator({

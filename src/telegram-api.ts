@@ -133,6 +133,50 @@ function isTemporaryTelegramTransportError(error: unknown): boolean {
   return error.message === "fetch failed";
 }
 
+function isTemporaryTelegramError(error: unknown): boolean {
+  if (error instanceof TelegramHttpError) return error.status === 429 || (error.status >= 500 && error.status <= 599);
+  return isTemporaryTelegramTransportError(error);
+}
+
+async function throwHttpError(method: string, response: Response): Promise<never> {
+  let retryAfter: number | undefined;
+  if (response.status === 429 && ["deleteWebhook", "getFile", "downloadFile"].includes(method)) {
+    const json = await response.json().catch(() => null) as TelegramApiResponse<unknown> | null;
+    const seconds = json?.parameters?.retry_after ?? Number(response.headers.get("retry-after"));
+    if (Number.isSafeInteger(seconds) && seconds > 0) retryAfter = seconds;
+  } else {
+    await response.body?.cancel().catch(() => {});
+  }
+  throw new TelegramHttpError(method, response.status, retryAfter);
+}
+
+// Retry only the read (including its response body), never an update handler or an outgoing send.
+async function readTelegramFile<T>(
+  method: "getFile" | "downloadFile", read: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read(AbortSignal.timeout(method === "getFile" ? 12_000 : 90_000));
+    } catch (error) {
+      if (!isTemporaryTelegramError(error) || attempt >= 3) throw error;
+      const retryAfter = error instanceof TelegramHttpError ? error.retryAfterSeconds : undefined;
+      if (retryAfter && retryAfter > 30) throw error;
+      const waitMs = Math.max(attempt * 500, (retryAfter ?? 0) * 1000);
+      const reason = error instanceof TelegramHttpError ? `HTTP ${error.status}` : "temporary network error";
+      process.stderr.write(`[telegram file] ${method}: ${reason}; retrying ${attempt + 1}/3 in ${waitMs} ms.\n`);
+      await delay(waitMs);
+    }
+  }
+}
+
+export function downloadTelegramFile(link: string): Promise<Buffer> {
+  return readTelegramFile("downloadFile", async signal => {
+    const response = await fetch(link, { signal });
+    if (!response.ok) return throwHttpError("downloadFile", response);
+    return Buffer.from(await response.arrayBuffer());
+  });
+}
+
 export async function startTelegramPolling(
   bot: {
     deleteWebHook(signal?: AbortSignal): Promise<unknown>;
@@ -150,9 +194,7 @@ export async function startTelegramPolling(
       break;
     } catch (error) {
       const status = error instanceof TelegramHttpError ? error.status : null;
-      const retryable = status === 429 || (status !== null && status >= 500 && status <= 599) ||
-        isTemporaryTelegramTransportError(error);
-      if (!retryable) throw error;
+      if (!isTemporaryTelegramError(error)) throw error;
       const retryAfter = error instanceof TelegramHttpError ? error.retryAfterSeconds : undefined;
       const waitMs = Math.min(2_147_000_000, Math.max(backoff, (retryAfter ?? 0) * 1000));
       log(`deleteWebhook: ${status === null ? "temporary network error" : `HTTP ${status}`}; retrying in ${waitMs} ms.`);
@@ -256,9 +298,8 @@ export default class TelegramBot {
   }
 
   async getFileLink(fileId: string): Promise<string> {
-    const file = await this.callApi<GetFileResult>("getFile", {
-      file_id: fileId
-    });
+    const file = await readTelegramFile("getFile", signal =>
+      this.callApi<GetFileResult>("getFile", { file_id: fileId }, signal));
 
     if (!file.file_path) {
       throw new Error("Telegram did not return file_path for the requested file.");
@@ -350,15 +391,7 @@ export default class TelegramBot {
       signal
     });
 
-    if (!response.ok) {
-      let retryAfter: number | undefined;
-      if (response.status === 429 && method === "deleteWebhook") {
-        const json = await response.json().catch(() => null) as TelegramApiResponse<unknown> | null;
-        const seconds = json?.parameters?.retry_after ?? Number(response.headers.get("retry-after"));
-        if (Number.isSafeInteger(seconds) && seconds > 0) retryAfter = seconds;
-      }
-      throw new TelegramHttpError(method, response.status, retryAfter);
-    }
+    if (!response.ok) return throwHttpError(method, response);
 
     const result = (await response.json()) as TelegramApiResponse<T>;
     if (!result.ok) {

@@ -76,7 +76,7 @@ See [SECURITY.md](SECURITY.md) before connecting Telegram to a workspace.
 - `/codex_status` shows Codex Desktop status
 - `/codex_start` starts Codex Desktop
 - `/codex_stop` stops Codex Desktop
-- `/interrupt` interrupts the active Codex response
+- `/interrupt` requests a stop without unlinking the chat. CLI and legacy Desktop IPC support a direct interrupt. On Desktop builds without that channel, the bridge checks the selected chat, sends one stop instruction to the active turn and checks its status. This is cooperative: a running tool may take time to finish. If the stop is not confirmed, use Stop in Codex.
 - `/unlink` detaches the selected Codex chat and clears the Telegram selection; the old `/panic` command still works as an alias
 - `/model` shows buttons from the local Codex model catalog, and `/reasoning` shows reasoning buttons. `/model <model-id>` and `/reasoning <level>` also work without the menus. The choices apply to subsequent messages from Telegram for the selected Desktop chat; use `default` to stop overriding that setting. If the model cache is unavailable, open Codex Desktop to refresh it or enter a model ID manually. The bridge does not start another App Server or modify the global Codex config. If Desktop rejects a model or effort, correct the pair or use `default`.
 - `/search <text>` searches local projects and chats

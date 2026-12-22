@@ -3,12 +3,13 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { normalizePath } from "./path-utils";
-import { DesktopModelOverrides, ProfileId } from "./types";
+import { DesktopModelOverrides, LanguageCode, ProfileId } from "./types";
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 type Endpoint = net.NetConnectOpts;
-type DesktopTool = "create_thread" | "send_message_to_thread";
+type DesktopTool = "create_thread" | "send_message_to_thread" | "read_thread";
 type DesktopOperation = DesktopTool | "status";
+export type StopResult = "idle" | "stopped" | "pending" | "changed" | "unavailable";
 
 interface RequestFailureDetails {
   stage: "connect" | "reply" | "encode";
@@ -177,9 +178,10 @@ export class NativeAppToolsClient implements AppTools {
         socket.destroy();
         error ? reject(error) : resolve(result);
       };
-      const timer = setTimeout(() => fail("timeout", tool === "list_projects"
+      const readOnly = tool === "list_projects" || tool === "read_thread";
+      const timer = setTimeout(() => fail("timeout", readOnly
         ? "Codex Desktop: timeout"
-        : "Codex Desktop не подтвердил запрос. Проверьте состояние чата перед повтором."), this.options.timeoutMs ?? (tool === "list_projects" ? 5000 : 60000));
+        : "Codex Desktop не подтвердил запрос. Проверьте состояние чата перед повтором."), this.options.timeoutMs ?? (readOnly ? 5000 : 60000));
       socket.once("connect", () => {
         stage = "reply";
         const header = Buffer.alloc(4); header.writeUInt32LE(body.length);
@@ -302,6 +304,42 @@ export class DesktopChatCreator {
 
   async checkConnection(preferredCaller: string | null): Promise<void> {
     await this.connect(preferredCaller, "status");
+  }
+
+  // App Tools has no hard interrupt. Steer the active turn once, then check
+  // its status. An accepted message alone is not confirmation of a stop.
+  async requestStop(threadId: string, language: LanguageCode, isCurrent: () => Promise<boolean>): Promise<StopResult> {
+    const context = await this.connect(threadId, "read_thread");
+    const read = async () => {
+      const result = await context.call("read_thread", {
+        threadId, hostId: "local", turnLimit: 1, itemLimit: 1, maxOutputCharsPerItem: 0
+      });
+      const thread = result?.thread;
+      if (thread?.id !== threadId || thread.hostId !== "local" || thread.kind !== "codex") return null;
+      if (thread.status?.type === "idle") return "idle";
+      const turn = result.turns?.[0];
+      if (thread.status?.type !== "active" || thread.status.activeFlags?.length || turn?.status !== "inProgress" ||
+          typeof turn.id !== "string" || !turn.id) return null;
+      return { id: turn.id };
+    };
+    const active = await read();
+    if (!active) return "unavailable";
+    if (active === "idle") return "idle";
+    if (!await isCurrent()) return "changed";
+    await context.call("send_message_to_thread", {
+      threadId, hostId: "local",
+      prompt: language === "ru"
+        ? "Стоп. Немедленно прекрати текущую задачу. Не начинай новых действий. Заверши ход коротким подтверждением остановки."
+        : "Stop the current task immediately. Take no further actions. End the turn with a brief acknowledgement."
+    });
+    for (const ms of [500, 1000, 2000, 3000]) {
+      await delay(ms);
+      const current = await read().catch(() => null);
+      if (current === "idle") return "stopped";
+      if (!current) return "pending";
+      if (current.id !== active.id) return "changed";
+    }
+    return "pending";
   }
 
   private async connect(preferredCaller: string | null, operation: DesktopOperation): Promise<DesktopContext> {

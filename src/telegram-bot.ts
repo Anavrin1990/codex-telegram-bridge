@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { TelegramBotStore } from "./bot-store";
 import { CodexCliBridge, CodexCliRun } from "./codex-cli";
 import { hasCodexCliExecutable } from "./codex-cli-path";
-import { DesktopChatCreator } from "./codex-desktop-chats";
+import { DesktopChatCreator, StopResult } from "./codex-desktop-chats";
 import { getCodexDesktopStatus, startCodexDesktop, stopCodexDesktop } from "./codex-desktop";
 import { CodexUsageReader } from "./codex-usage";
 import { AppConfig } from "./config";
@@ -16,6 +16,7 @@ import { notificationModeLabel, profileLabel, t, usageWindowLabel } from "./i18n
 import { isSameOrParentPath, normalizePath } from "./path-utils";
 import TelegramBot, {
   CallbackQuery,
+  downloadTelegramFile,
   InlineKeyboardButton,
   InlineKeyboardMarkup,
   Message,
@@ -24,7 +25,7 @@ import TelegramBot, {
   TelegramMessageEntity,
   User
 } from "./telegram-api";
-import { AssistantMessage, DESKTOP_MODEL_ID, DESKTOP_REASONING_LEVELS, DesktopModelOverrides, DesktopReasoningLevel, LanguageCode, NotificationMode, ProfileId, SessionTurnEnd, SessionTurnStart, ThreadInfo } from "./types";
+import { AssistantMessage, DESKTOP_MODEL_ID, DESKTOP_REASONING_LEVELS, DesktopModelOverrides, DesktopReasoningLevel, LanguageCode, NotificationMode, PersistedChatState, ProfileId, SessionTurnEnd, SessionTurnStart, ThreadInfo } from "./types";
 import { LocalVoiceTranscriber } from "./voice-transcriber";
 
 interface ActiveCliRunState {
@@ -75,6 +76,7 @@ export class TelegramCodexBridge {
   private readonly pendingVoiceReplies = new Map<number, VoiceReply[]>();
   private readonly replyInputByChatId = new Map<number, ReplyInput>();
   private readonly desktopChats: DesktopChatCreator;
+  private readonly stoppingThreads = new Set<string>();
   private readonly creatingChats = new Set<number>();
   private readonly activeCliRunsByChatId = new Map<number, ActiveCliRunState>();
   private readonly bot: TelegramBot;
@@ -268,6 +270,7 @@ export class TelegramCodexBridge {
     }
 
     prompt = await this.withTelegramReplyContext(prompt, message, selectedThread?.sessionFilePath);
+    if (!await this.sameDestination(chatId, state)) return;
 
     if (state.pendingAction?.type === "search") {
       await this.store.setPendingAction(chatId, null);
@@ -291,6 +294,18 @@ export class TelegramCodexBridge {
     }
 
     await this.dispatchPromptToThread(chatId, selectedThread, prompt, imagePaths, voiceTranscript);
+  }
+
+  // Download retries and local transcription may outlive an unlink or a chat switch.
+  private async sameDestination(chatId: number, before: PersistedChatState): Promise<boolean> {
+    const after = await this.store.getChatState(chatId);
+    if (before.selectedThreadId === after.selectedThreadId && before.selectedProjectPath === after.selectedProjectPath &&
+        before.pendingAction?.type === after.pendingAction?.type &&
+        before.pendingAction?.createdAt === after.pendingAction?.createdAt) return true;
+    await this.bot.sendMessage(chatId, before.language === "ru"
+      ? "Выбор чата изменился во время обработки. Сообщение не отправлено."
+      : "The chat selection changed during processing. The message was not forwarded.");
+    return false;
   }
 
   private async transcribeTelegramVoice(chatId: number, fileId: string, language: LanguageCode): Promise<string | null> {
@@ -493,11 +508,44 @@ export class TelegramCodexBridge {
       return;
     }
 
-    await this.ipcClient.interruptTurn(state.selectedThreadId);
-    this.pendingVoiceReplies.delete(chatId);
-    this.replyInputByChatId.delete(chatId);
-    this.typingByChatId.get(chatId)?.stop();
-    await this.bot.sendMessage(chatId, "Interrupt signal sent to the selected Codex chat.");
+    const threadId = state.selectedThreadId;
+    if (this.stoppingThreads.has(threadId)) return;
+    this.stoppingThreads.add(threadId);
+    const input = this.replyInputByChatId.get(chatId);
+    const typing = this.typingByChatId.get(chatId);
+    const isCurrent = async () => (await this.store.getChatState(chatId)).selectedThreadId === threadId &&
+      this.replyInputByChatId.get(chatId) === input && !this.activeCliRunsByChatId.has(chatId);
+    try {
+      let outcome: StopResult | "sent" = "sent";
+      try {
+        await this.ipcClient.interruptTurn(threadId);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        // Never replay an interrupt after a timeout or an ambiguous disconnect.
+        if (code === "ENOENT" || code === "ECONNREFUSED" ||
+            (error instanceof Error && error.message.includes("no-client-found"))) {
+          outcome = await this.desktopChats.requestStop(threadId, state.language, isCurrent)
+            .catch(() => "unavailable" as const);
+        } else {
+          outcome = "unavailable";
+        }
+      }
+      process.stdout.write(`[codex interrupt] outcome=${outcome}\n`);
+      // A mirrored final response may already have cleared the original input.
+      if ((await this.store.getChatState(chatId)).selectedThreadId !== threadId || this.activeCliRunsByChatId.has(chatId)) return;
+      const currentInput = this.replyInputByChatId.get(chatId);
+      if (currentInput && currentInput !== input) return;
+      const currentTyping = this.typingByChatId.get(chatId);
+      if (currentTyping && currentTyping !== typing) return;
+      if (outcome === "sent" || outcome === "idle" || outcome === "stopped") {
+        this.pendingVoiceReplies.delete(chatId);
+        this.replyInputByChatId.delete(chatId);
+        currentTyping?.stop();
+      }
+      await this.bot.sendMessage(chatId, t(state.language, `interrupt.${outcome}`));
+    } finally {
+      this.stoppingThreads.delete(threadId);
+    }
   }
 
   private async handleInterruptCommand(chatId: number, from?: User): Promise<void> {
@@ -555,11 +603,12 @@ export class TelegramCodexBridge {
     }
 
     if (prompt && prompt.trim()) {
-      const selectedThreadId = message?.reply_to_message?.voice
-        ? (await this.store.getChatState(chatId)).selectedThreadId
-        : null;
+      const before = message?.reply_to_message?.voice ? await this.store.getChatState(chatId) : null;
+      const selectedThreadId = before?.selectedThreadId;
       const selectedThread = selectedThreadId ? await this.sessions.getThread(selectedThreadId) : null;
-      await this.startNewChat(chatId, await this.withTelegramReplyContext(prompt.trim(), message, selectedThread?.sessionFilePath), []);
+      const withContext = await this.withTelegramReplyContext(prompt.trim(), message, selectedThread?.sessionFilePath);
+      if (before && !await this.sameDestination(chatId, before)) return;
+      await this.startNewChat(chatId, withContext, []);
       return;
     }
 
@@ -586,6 +635,7 @@ export class TelegramCodexBridge {
 
     const thread = state.selectedThreadId ? await this.sessions.getThread(state.selectedThreadId) : null;
     const prompt = await this.withTelegramReplyContext(trimmed, message, thread?.sessionFilePath);
+    if (message?.reply_to_message?.voice && !await this.sameDestination(chatId, state)) return;
     if (state.pendingAction?.type === "new-chat-cli") {
       await this.store.setPendingAction(chatId, null);
       await this.startNewCliChat(chatId, prompt, []);
@@ -1381,10 +1431,7 @@ export class TelegramCodexBridge {
   }
 
   private async downloadTelegramFile(fileId: string): Promise<Buffer> {
-    const link = await this.bot.getFileLink(fileId);
-    const response = await fetch(link);
-    if (!response.ok) throw new Error(`Failed to download Telegram file: HTTP ${response.status}`);
-    return Buffer.from(await response.arrayBuffer());
+    return downloadTelegramFile(await this.bot.getFileLink(fileId));
   }
 
   private async selectProject(chatId: number, projectKey: string, messageId?: number): Promise<void> {
